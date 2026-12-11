@@ -4,72 +4,147 @@ const builtin = @import("builtin");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const os = target.result.os.tag;
+    const wasm = target.result.cpu.arch.isWasm();
+    const hosted = os != .freestanding and !wasm;
 
-    const tune_mod = b.createModule(.{
-        .root_source_file = b.path("src/tune.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const device_default = switch (os) {
+        .macos, .ios, .linux, .windows => true,
+        else => false,
+    };
+    const device = b.option(bool, "device", "Build the sokol_audio device backend") orelse device_default;
+    const options = b.addOptions();
+    options.addOption(bool, "device", device);
+    const native_c: NativeC = .{
+        .device = device,
+        .ios_sdk = if (os == .ios) iosSdk(b, target) else null,
+    };
 
-    const lib = b.addLibrary(.{
-        .name = "tune",
-        .root_module = tune_mod,
-        .linkage = .static,
-    });
+    // The library Goose links through CMake: the song core, the audio engine
+    // with its vendored C (stb_vorbis, sokol_audio) and the C ABIs.
+    const lib_mod = libModule(b, target, optimize, options, native_c);
+    const lib = b.addLibrary(.{ .name = "tune", .root_module = lib_mod, .linkage = .static });
     b.installArtifact(lib);
+    const lib_step = b.step("lib", "Build only the static library");
+    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 
-    // The WAV CLI needs a hosted OS. Cross-builds of the player library for
-    // Linux, Windows and wasm skip it; the library stays device-free.
-    if (target.result.os.tag != .freestanding and target.result.cpu.arch != .wasm32) {
-        const exe = b.addExecutable(.{
-            .name = "tune-render",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/main.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
+    // The offline WAV renderer needs only the song core (which decodes
+    // sample banks with stb_vorbis) and a hosted OS.
+    if (hosted) {
+        const song_mod = b.createModule(.{
+            .root_source_file = b.path("src/song/tune.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
         });
-        b.installArtifact(exe);
+        addVorbis(b, song_mod);
+        const render_mod = b.createModule(.{
+            .root_source_file = b.path("src/cli/render.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        render_mod.addImport("song", song_mod);
+        const render = b.addExecutable(.{ .name = "tune-render", .root_module = render_mod });
+        b.installArtifact(render);
     }
 
-    // Real-time player: sokol_audio selects CoreAudio, WASAPI or PulseAudio on
-    // the host. Build it on the host only; cross builds keep the device-free
-    // library portable and do not need the host's audio headers.
-    const native = target.result.cpu.arch == builtin.cpu.arch and
-        target.result.os.tag == builtin.os.tag;
-    if (native and target.result.os.tag != .freestanding and
-        target.result.cpu.arch != .wasm32)
-    {
-        const play = b.addExecutable(.{
-            .name = "tune-play",
-            .root_module = b.createModule(.{
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            }),
+    // The real-time player opens the device, so build it for this machine
+    // only; cross builds keep the library alone.
+    const native = target.result.cpu.arch == builtin.cpu.arch and os == builtin.os.tag;
+    if (native and device and hosted) {
+        const play_mod = b.createModule(.{
+            .root_source_file = b.path("src/cli/play.zig"),
+            .target = target,
+            .optimize = optimize,
         });
-        play.root_module.addCSourceFiles(.{
-            .files = &.{"src/play.c"},
-            .flags = &.{ "-std=c99", "-O2" },
-        });
-        play.root_module.addIncludePath(b.path("include"));
-        play.root_module.addIncludePath(b.path("references"));
-        play.root_module.linkLibrary(lib);
-        play.root_module.linkSystemLibrary("m", .{});
-        if (target.result.os.tag == .macos) {
-            play.root_module.linkFramework("AudioToolbox", .{});
-        } else if (target.result.os.tag == .linux) {
-            play.root_module.linkSystemLibrary("pulse-simple", .{});
-            play.root_module.linkSystemLibrary("pulse", .{});
-        } else if (target.result.os.tag == .windows) {
-            play.root_module.linkSystemLibrary("ole32", .{});
-            play.root_module.linkSystemLibrary("kernel32", .{});
-        }
+        play_mod.addImport("tune", lib_mod);
+        const play = b.addExecutable(.{ .name = "tune-play", .root_module = play_mod });
         b.installArtifact(play);
     }
 
-    const tests = b.addTest(.{ .root_module = tune_mod });
-    const run_tests = b.addRunArtifact(tests);
+    const test_mod = libModule(b, target, optimize, options, native_c);
+    test_mod.addAnonymousImport("fixture_gunshot_ogg", .{ .root_source_file = b.path("assets/sounds/gunshot.ogg") });
+    test_mod.addAnonymousImport("fixture_drips_ogg", .{ .root_source_file = b.path("assets/sounds/drips.ogg") });
+    test_mod.addAnonymousImport("fixture_smoke_tune", .{ .root_source_file = b.path("tests/fixtures/smoke.tune") });
+    test_mod.addAnonymousImport("fixture_bank_tune", .{ .root_source_file = b.path("tests/fixtures/bank/smoke.tune") });
+    test_mod.addAnonymousImport("fixture_bank_tunebank", .{ .root_source_file = b.path("tests/fixtures/bank/smoke.tunebank") });
+    test_mod.addAnonymousImport("fixture_room_impulses", .{ .root_source_file = b.path("tests/fixtures/room_impulses.bin") });
+    const tests = b.addTest(.{ .root_module = test_mod });
     const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+/// What the vendored C needs from the target.
+const NativeC = struct {
+    device: bool,
+    ios_sdk: ?[]const u8,
+};
+
+fn libModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    options: *std.Build.Step.Options,
+    native_c: NativeC,
+) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+    });
+    mod.addOptions("build_options", options);
+    mod.addIncludePath(b.path("vendor"));
+    addVorbis(b, mod);
+    if (!native_c.device) return mod;
+
+    const os = target.result.os.tag;
+    mod.addCSourceFile(.{
+        .file = b.path("src/audio/sokol_audio.c"),
+        .flags = &.{ "-fno-sanitize=undefined", "-w" },
+        // sokol uses AVAudioSession on iOS, which is Objective-C.
+        .language = if (os == .ios) .objective_c else .c,
+    });
+    switch (os) {
+        .macos => mod.linkFramework("AudioToolbox", .{}),
+        .ios => {
+            const root = native_c.ios_sdk.?;
+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ root, "System/Library/Frameworks" }) });
+            mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/include" }) });
+            mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ root, "usr/lib" }) });
+            mod.linkFramework("AudioToolbox", .{});
+            mod.linkFramework("AVFoundation", .{});
+            mod.linkFramework("Foundation", .{});
+        },
+        .linux => {
+            mod.linkSystemLibrary("pulse-simple", .{});
+            mod.linkSystemLibrary("pulse", .{});
+        },
+        .windows => {
+            mod.linkSystemLibrary("ole32", .{});
+            mod.linkSystemLibrary("kernel32", .{});
+        },
+        else => {},
+    }
+    return mod;
+}
+
+/// Compiles stb_vorbis into a module that holds the song core. The module
+/// must link libc.
+fn addVorbis(b: *std.Build, mod: *std.Build.Module) void {
+    // Vendored C is third-party: no warnings, and no UB sanitizer, which
+    // traps on stb_vorbis's intentional shifts in Debug.
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/stb_vorbis.c"),
+        .flags = &.{ "-std=c99", "-DSTB_VORBIS_NO_STDIO", "-DSTB_VORBIS_NO_PUSHDATA_API", "-fno-sanitize=undefined", "-w" },
+    });
+}
+
+/// The iOS SDK a cross build compiles against: `-Dios-sdk=<path>`, or what
+/// xcrun reports for the device or the simulator.
+fn iosSdk(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+    if (b.option([]const u8, "ios-sdk", "Path to the iOS SDK (default: from xcrun)")) |path| return path;
+    const sdk = if (target.result.abi == .simulator) "iphonesimulator" else "iphoneos";
+    return std.mem.trim(u8, b.run(&.{ "xcrun", "--sdk", sdk, "--show-sdk-path" }), " \n");
 }

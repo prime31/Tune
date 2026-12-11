@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct Tune Tune;
+typedef struct TuneBank TuneBank;
 
 /* Main thread. Allocates the engine. Returns NULL on failure. */
 Tune* tune_create(int32_t sample_rate);
@@ -19,13 +20,20 @@ void tune_destroy(Tune* tune);
  * failure. Read tune_last_error after a failure. */
 int32_t tune_load_music(Tune* tune, const void* data, size_t size);
 
-/* Main thread. Sets the shared sample bank, the bytes of a .tunebank file.
- * Songs packed with --bank carry no PCM and read it from here, so many songs
- * can share one copy of the samples. The bytes must stay valid while a song
- * that uses them plays, and the file must be the one the songs were packed
- * against. Kept across tune_load_music and tune_reset. 0 on success. */
-int32_t tune_set_bank(Tune* tune, const void* data, size_t size);
-void tune_clear_bank(Tune* tune);
+/* Main thread. Loads a shared sample bank, the bytes of a .tunebank file.
+ * The samples are decoded now, into memory the bank owns, so the bytes may be
+ * freed when this returns. Returns NULL on failure; if error is not NULL it
+ * then points at a fixed message. */
+TuneBank* tune_bank_create(const void* data, size_t size, const char** error);
+void tune_bank_destroy(TuneBank* bank);
+
+/* Main thread. Sets the bank a Tune reads from, or clears it with NULL. Songs
+ * packed with --bank carry no PCM and read it from here, so many songs and
+ * many Tunes can share one copy of the samples. The bank must be the one the
+ * songs were packed against, and must outlive every Tune it is set on.
+ * Setting or clearing it unloads the loaded song. Kept across
+ * tune_load_music and tune_reset. */
+void tune_set_bank(Tune* tune, const TuneBank* bank);
 
 /* Main thread. Rebuilds the scheduler, voices and effects from the loaded
  * blob. The blob must still be alive. 0 on success, -1 on failure. */

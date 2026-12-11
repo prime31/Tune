@@ -1,60 +1,45 @@
 cmake_minimum_required(VERSION 3.20)
 project(tune_goose C)
-set(CMAKE_C_STANDARD 11)
 
+# The package's native part is all Zig plus vendored C, and build.zig is its
+# one build definition: this file only runs `zig build lib` and publishes the
+# archive with the system libraries it needs.
 find_program(ZIG_EXECUTABLE zig REQUIRED)
 
-set(TUNE_CORE_LIB "${CMAKE_CURRENT_BINARY_DIR}/libtune_core.a")
+set(TUNE_ZIG_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/zig")
+set(TUNE_LIB "${TUNE_ZIG_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}tune${CMAKE_STATIC_LIBRARY_SUFFIX}")
+file(GLOB_RECURSE TUNE_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.zig"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
+list(APPEND TUNE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/build.zig"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb_vorbis.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/sokol_audio.h")
+
 add_custom_command(
-    OUTPUT "${TUNE_CORE_LIB}"
-    COMMAND "${ZIG_EXECUTABLE}" build-lib
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/tune.zig"
-            -static -OReleaseSmall
-            "-femit-bin=${TUNE_CORE_LIB}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/tune.zig"
+    OUTPUT "${TUNE_LIB}"
+    COMMAND "${ZIG_EXECUTABLE}" build lib -Doptimize=ReleaseFast
+            --prefix "${TUNE_ZIG_PREFIX}"
+    DEPENDS ${TUNE_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     VERBATIM)
+add_custom_target(tune_zig DEPENDS "${TUNE_LIB}")
 
-add_custom_target(tune_core_build DEPENDS "${TUNE_CORE_LIB}")
-
-add_library(tune_impl STATIC
-    src/goose_tune.c
-    src/goose_host.c)
-add_dependencies(tune_impl tune_core_build)
-target_include_directories(tune_impl PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/references")
-target_link_libraries(tune_impl PUBLIC "${TUNE_CORE_LIB}")
-if(NOT MSVC)
-    target_link_libraries(tune_impl PUBLIC m)
-endif()
-
-find_package(Threads REQUIRED)
-target_link_libraries(tune_impl PUBLIC Threads::Threads)
+# Goose links this target's whole closure from an app that imports `tune`.
+# An interface library passes its build dependency on to whoever links it.
+add_library(tune INTERFACE)
+add_dependencies(tune tune_zig)
+target_link_libraries(tune INTERFACE "${TUNE_LIB}")
 
 if(APPLE)
-    target_link_libraries(tune_impl PUBLIC "-framework AudioToolbox")
-elseif(WIN32)
-    target_link_libraries(tune_impl PUBLIC ole32 kernel32)
-elseif(UNIX)
-    find_path(PULSE_INCLUDE_DIR pulse/simple.h)
-    find_library(PULSE_SIMPLE_LIBRARY pulse-simple)
-    find_library(PULSE_LIBRARY pulse)
-    find_path(ALSA_INCLUDE_DIR alsa/asoundlib.h)
-    find_library(ALSA_LIBRARY asound)
-    if(PULSE_INCLUDE_DIR AND PULSE_SIMPLE_LIBRARY AND PULSE_LIBRARY)
-        target_include_directories(tune_impl PRIVATE "${PULSE_INCLUDE_DIR}")
-        target_link_libraries(tune_impl PUBLIC "${PULSE_SIMPLE_LIBRARY}" "${PULSE_LIBRARY}")
-    elseif(ALSA_INCLUDE_DIR AND ALSA_LIBRARY)
-        target_include_directories(tune_impl PRIVATE "${ALSA_INCLUDE_DIR}")
-        target_compile_definitions(tune_impl PRIVATE SAUDIO_USE_ALSA)
-        target_link_libraries(tune_impl PUBLIC "${ALSA_LIBRARY}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_link_libraries(tune INTERFACE
+            "-framework AudioToolbox" "-framework AVFoundation" "-framework Foundation")
     else()
-        target_compile_definitions(tune_impl PRIVATE SOKOL_DUMMY_BACKEND)
-        message(WARNING "tune host: no PulseAudio or ALSA headers; audio is disabled")
+        target_link_libraries(tune INTERFACE "-framework AudioToolbox")
     endif()
+elseif(WIN32)
+    target_link_libraries(tune INTERFACE ole32 kernel32)
+elseif(UNIX)
+    target_link_libraries(tune INTERFACE pulse-simple pulse m pthread)
 endif()
-
-# Goose links this interface target from an app that imports `tune`.
-add_library(tune INTERFACE)
-target_link_libraries(tune INTERFACE tune_impl)

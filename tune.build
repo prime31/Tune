@@ -1,3 +1,4 @@
-// The native part of the tune package. CMake builds the Zig core and the C
-// Goose wrappers; Goose links the target's whole link closure.
+// The native part of the tune package. CMake runs `zig build lib`, which
+// builds the Zig song core, the audio engine, its vendored C and the Goose
+// ABI into one static library; Goose links the target's whole link closure.
 cmake_target = "tune";

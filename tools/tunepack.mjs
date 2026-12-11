@@ -1,23 +1,30 @@
 #!/usr/bin/env node
-// Score v2 JSON -> tune binary v6.
+// Score v2 JSON -> tune binary v9.
 //
 // The runtime reads no JSON and no strings. Every value it needs is a fixed
 // field at a fixed offset. Asset IDs, track names and song titles stay in the
 // build log; they never reach the audio path.
 //
 // By default the song carries its own PCM. With `--bank shared.tunebank` the
-// PCM goes into one shared bank instead, so 100 songs that use the same
-// samples store them once; the song keeps only a reference to each.
+// samples go into one shared bank instead, as Ogg Vorbis, so 100 songs that
+// use the same samples store them once; the song keeps only a reference to
+// each.
 //
 // Supported:
-//   waves: sine, triangle, sawtooth, square, supersaw, pink noise
+//   waves: sine, triangle, sawtooth, square, pulse (pw, pwrate, pwsweep),
+//   supersaw, white and pink noise; a noise share in any oscillator
 //   samples: mono/stereo inline PCM, root, gated, begin/end, loop, reverse
-//   one music bus with delay, a Freeverb-style room and a room fade
-//   filter envelope, 12 dB or ladder filter, pitch envelope with pcurve,
-//   FM on sine, shape, chorus, phaser, tremolo, bus room fade
+//   up to 16 buses, each with a delay and walzer's generated room (size,
+//   low-pass, damping, pre-delay, fade, seed), timed bus changes, and
+//   ducking of up to 16 buses per event
+//   12 dB or ladder low-pass with resonance, drive, an envelope and an LFO,
+//   high-pass, pitch envelope with pcurve, vibrato, FM
+//   shape, distort, triode, krush, chorus, transient, tremolo, phaser
+//   cut groups
 //   master DC, compressor and soft clip
 // Everything else is a build error. No silent drops.
 import { readFileSync, writeFileSync } from "node:fs";
+import { encodeVorbis } from "./ogg-vorbis.mjs";
 
 const positional = [];
 let bankPath = null;
@@ -41,10 +48,19 @@ if (!scorePath || !outPath || positional.length > 2) {
 
 const HEADER = 128;
 const TRACK = 8;
-const EVENT = 212;
+const BUS = 40;
+const BUS_CHANGE = 36;
+const DUCK = 16;
+const EVENT = 284;
 const ASSET = 32;
 const MAGIC = "TUNE";
-const VERSION = 6;
+const VERSION = 9;
+const MAX_BUSES = 16;
+const MAX_BUS_CHANGES = 1024;
+// Walzer's budget for the distinct rooms of a score.
+const MAX_ROOMS = 16;
+const MAX_ROOM_SECONDS = 40;
+const MAX_DUCK_TARGETS = 16;
 const RATE = 48000;
 const FLAG_LOOP = 1;
 const FLAG_SOFT = 2;
@@ -52,9 +68,12 @@ const FLAG_COMPRESSOR = 4;
 const FLAG_BANK = 8;
 const ASSET_IN_BANK = 1;
 const BANK_MAGIC = "TUNB";
-const BANK_VERSION = 1;
+const BANK_VERSION = 2;
 const BANK_HEADER = 32;
 const BANK_ASSET = 32;
+const CODEC_VORBIS = 1;
+// libvorbis VBR quality for bank samples, about 160 kbit/s for 44.1 kHz stereo.
+const BANK_VORBIS_QUALITY = 5;
 
 // FNV-1a of the PCM bytes. The engine checks it against the bank, so a song
 // packed against one bank fails on another instead of playing noise.
@@ -67,57 +86,76 @@ function contentId(bytes) {
   return h >>> 0;
 }
 
+// A bank holds each sample as an Ogg Vorbis stream (or as PCM16, which the
+// engine also reads). Its records describe the decoded PCM: `pcmOffset` is
+// where the sample starts in the PCM image the engine builds when it loads
+// the bank, the sum of the PCM sizes of the records before it.
 function readBank(path) {
   let bytes;
   try {
     bytes = readFileSync(path);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
-    return { records: [], pcm: Buffer.alloc(0) };
+    return { records: [], pcmBytes: 0 };
   }
   if (bytes.length < BANK_HEADER || bytes.toString("ascii", 0, 4) !== BANK_MAGIC) {
     console.error(`tunepack: ${path}: not a sample bank`);
     process.exit(1);
   }
   if (bytes.readUInt16LE(4) !== BANK_VERSION) {
-    console.error(`tunepack: ${path}: bank version ${bytes.readUInt16LE(4)} is not ${BANK_VERSION}`);
+    console.error(
+      `tunepack: ${path}: bank version ${bytes.readUInt16LE(4)} is not ${BANK_VERSION}; ` +
+        "delete the bank and pack its songs again",
+    );
     process.exit(1);
   }
   const count = bytes.readUInt32LE(8);
   const tableOffset = bytes.readUInt32LE(12);
-  const pcmOffset = bytes.readUInt32LE(16);
-  const pcmBytes = bytes.readUInt32LE(20);
+  const dataOffset = bytes.readUInt32LE(16);
+  const dataBytes = bytes.readUInt32LE(20);
   const total = bytes.readUInt32LE(24);
   if (
     tableOffset < BANK_HEADER ||
-    pcmOffset < tableOffset + count * BANK_ASSET ||
+    dataOffset < tableOffset + count * BANK_ASSET ||
     tableOffset + count * BANK_ASSET > bytes.length ||
-    pcmOffset + pcmBytes > bytes.length ||
+    dataOffset + dataBytes > bytes.length ||
     total > bytes.length
   ) {
     console.error(`tunepack: ${path}: sample bank tables are outside the file`);
     process.exit(1);
   }
   const records = [];
+  let pcmBytes = 0;
   for (let i = 0; i < count; i++) {
     const at = tableOffset + i * BANK_ASSET;
-    records.push({
+    const record = {
       sampleRate: bytes.readUInt32LE(at),
       frames: bytes.readUInt32LE(at + 4),
       channels: bytes.readUInt16LE(at + 8),
+      codec: bytes.readUInt8(at + 10),
       pcmOffset: bytes.readUInt32LE(at + 12),
       pcmBytes: bytes.readUInt32LE(at + 16),
       contentId: bytes.readUInt32LE(at + 20),
-    });
+    };
+    const offset = bytes.readUInt32LE(at + 24);
+    const size = bytes.readUInt32LE(at + 28);
+    if (record.pcmOffset !== pcmBytes || offset + size > dataBytes) {
+      console.error(`tunepack: ${path}: sample ${i} of the bank is outside its data`);
+      process.exit(1);
+    }
+    record.data = bytes.subarray(dataOffset + offset, dataOffset + offset + size);
+    pcmBytes += record.pcmBytes;
+    records.push(record);
   }
-  return { records, pcm: bytes.subarray(pcmOffset, pcmOffset + pcmBytes) };
+  return { records, pcmBytes };
 }
 
 function writeBank(path, bank) {
   const tableOffset = BANK_HEADER;
-  const pcmOffset = tableOffset + bank.records.length * BANK_ASSET;
-  const total = pcmOffset + bank.pcm.length;
-  if (total > 0xffffffff) {
+  const dataOffset = tableOffset + bank.records.length * BANK_ASSET;
+  const dataBytes = bank.records.reduce((sum, r) => sum + r.data.length, 0);
+  const total = dataOffset + dataBytes;
+  if (total > 0xffffffff || bank.pcmBytes > 0xffffffff) {
     console.error("tunepack: the sample bank is larger than 4 GiB");
     process.exit(1);
   }
@@ -127,25 +165,31 @@ function writeBank(path, bank) {
   out.writeUInt16LE(BANK_HEADER, 6);
   out.writeUInt32LE(bank.records.length, 8);
   out.writeUInt32LE(tableOffset, 12);
-  out.writeUInt32LE(pcmOffset, 16);
-  out.writeUInt32LE(bank.pcm.length, 20);
+  out.writeUInt32LE(dataOffset, 16);
+  out.writeUInt32LE(dataBytes, 20);
   out.writeUInt32LE(total, 24);
+  let offset = 0;
   bank.records.forEach((r, i) => {
     const at = tableOffset + i * BANK_ASSET;
     out.writeUInt32LE(r.sampleRate, at);
     out.writeUInt32LE(r.frames, at + 4);
     out.writeUInt16LE(r.channels, at + 8);
+    out.writeUInt8(r.codec, at + 10);
     out.writeUInt32LE(r.pcmOffset, at + 12);
     out.writeUInt32LE(r.pcmBytes, at + 16);
     out.writeUInt32LE(r.contentId, at + 20);
+    out.writeUInt32LE(offset, at + 24);
+    out.writeUInt32LE(r.data.length, at + 28);
+    r.data.copy(out, dataOffset + offset);
+    offset += r.data.length;
   });
-  bank.pcm.copy(out, pcmOffset);
   writeFileSync(path, out);
 }
 
-// One copy of each distinct sample. A sample already in the bank keeps its
-// offset, so songs packed earlier still point at the same bytes.
-function addToBank(bank, bytes, sampleRate, frames, channels) {
+// One copy of each distinct sample. The bank keeps no PCM to compare with,
+// so a sample is the same when its content id and its shape are. A new
+// sample goes after the others: songs packed earlier keep their offsets.
+async function addToBank(bank, bytes, sampleRate, frames, channels) {
   const id = contentId(bytes);
   const found = bank.records.find(
     (r) =>
@@ -153,24 +197,36 @@ function addToBank(bank, bytes, sampleRate, frames, channels) {
       r.sampleRate === sampleRate &&
       r.frames === frames &&
       r.channels === channels &&
-      r.pcmBytes === bytes.length &&
-      bank.pcm.subarray(r.pcmOffset, r.pcmOffset + r.pcmBytes).equals(bytes),
+      r.pcmBytes === bytes.length,
   );
-  if (found) return { pcmOffset: found.pcmOffset, contentId: id, added: false };
-  const pcmOffset = bank.pcm.length;
-  bank.pcm = Buffer.concat([bank.pcm, bytes]);
+  if (found) return { pcmOffset: found.pcmOffset, added: false };
+  let data;
+  try {
+    data = await encodeVorbis(bytes, channels, sampleRate, BANK_VORBIS_QUALITY);
+  } catch (error) {
+    console.error(`tunepack: ${error.message}`);
+    process.exit(1);
+  }
+  const pcmOffset = bank.pcmBytes;
   bank.records.push({
     sampleRate,
     frames,
     channels,
+    codec: CODEC_VORBIS,
     pcmOffset,
     pcmBytes: bytes.length,
     contentId: id,
+    data,
   });
-  return { pcmOffset, contentId: id, added: true };
+  bank.pcmBytes += bytes.length;
+  return { pcmOffset, added: true };
 }
 
-const WAVES = new Set(["sine", "triangle", "sawtooth", "square", "supersaw", "pink"]);
+const KIND_SAMPLE = 5;
+const WAVES = { sine: 0, triangle: 1, sawtooth: 2, square: 3, supersaw: 4, pink: 6, pulse: 7, white: 8 };
+const NOISE_KINDS = new Set([WAVES.pink, WAVES.white]);
+// Walzer's `distorttype` names, in the order of the engine's curves.
+const DISTORT_CURVES = ["scurve", "soft", "hard", "cubic", "diode", "asym", "fold", "sinefold", "chebyshev"];
 const PARAMS = new Set([
   "gain", "postgain", "pan",
   "attack", "decay", "sustain", "release",
@@ -185,7 +241,15 @@ const PARAMS = new Set([
   "phasercenter", "phaserrate", "phaserdepth", "phasersweep",
   "tremolo", "tremolodepth",
   "ftype", "pcurve",
+  "lpq", "drive", "lpdepth", "lprate",
+  "pw", "pwrate", "pwsweep", "noise",
+  "distort", "distortvol", "distorttype", "krush", "kcutoff",
+  "transient", "cut",
 ]);
+// Controls that may be an array: `transient` is one value or [attack, sustain].
+const ARRAY_PARAMS = new Set(["transient"]);
+// The duck controls take one value or one value per target bus.
+const DUCK_PARAMS = new Set(["duckbus", "duckdepth", "duckattack", "duckonset"]);
 
 const errors = [];
 const fail = (message) => errors.push(message);
@@ -210,6 +274,9 @@ if (score.version !== 2) fail(`version: must be 2, got ${score.version}`);
 const seconds = check("seconds", score.seconds, 0.0001, 2048);
 const loop = score.loop !== false;
 const loopFrames = Math.max(1, Math.round(seconds * RATE));
+// Walzer seeds each voice's random stream from the score seed.
+const seed = value(score.seed, 1);
+if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) fail(`seed: ${seed} is not a 32-bit integer`);
 const tailFrames = loop ? 0 : Math.max(0, Math.round(value(score.tail, 0) * RATE));
 if (tailFrames > 15 * RATE) fail(`tail: ${score.tail} is longer than 15 s`);
 
@@ -220,8 +287,8 @@ if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 32) {
 const trackCount = Array.isArray(tracks) ? tracks.length : 0;
 
 const maxPolyphony = value(score.maxPolyphony, 64);
-if (!Number.isInteger(maxPolyphony) || maxPolyphony < 1 || maxPolyphony > 64) {
-  fail(`maxPolyphony: ${maxPolyphony} is outside 1..64 (the engine limit)`);
+if (!Number.isInteger(maxPolyphony) || maxPolyphony < 1 || maxPolyphony > 256) {
+  fail(`maxPolyphony: ${maxPolyphony} is outside 1..256`);
 }
 
 const master = score.master ?? {};
@@ -244,27 +311,89 @@ const compressor = comp
     }
   : { threshold: 0, ratio: 1, knee: 0, attack: 0.01, release: 0.1, makeup: 0 };
 
-const buses = score.buses;
-if (!Array.isArray(buses) || buses.length !== 1) {
-  fail(`buses: this slice supports exactly one music bus, got ${buses?.length ?? "none"}`);
-}
-const bus = buses?.[0] ?? {};
-for (const key of Object.keys(bus)) {
-  if (!["label", "delaytime", "delayfeedback", "roomsize", "roomlp", "roomdim", "roompredelay", "roomfade"].includes(key)) {
-    fail(`buses[0].${key}: not in this slice`);
+// Bus fields with walzer's ranges and defaults: a 0.25 s delay with 0.5
+// feedback, so a delay send is never silently dropped, and default_room:
+// 1.8 s, 15 kHz, 1 kHz damping, 0.1 s fade, and the score's seed for the
+// noise of its impulse response. Only walzer's generated room is supported:
+// the algorithmic room (`roomtype`) and a room from a recorded impulse
+// response (`ir`, `irbegin`, `irspeed`) are errors.
+const BUS_FIELDS = {
+  delaytime: { fallback: 0.25, lo: 0.001, hi: 4 },
+  delayfeedback: { fallback: 0.5, lo: 0, hi: 0.98 },
+  roomsize: { fallback: 1.8, lo: 0.1, hi: 10 },
+  roomlp: { fallback: 15000, lo: 30, hi: 20000 },
+  roomdim: { fallback: 1000, lo: 30, hi: 20000 },
+  roompredelay: { fallback: 0, lo: 0, hi: 1 },
+  roomfade: { fallback: 0.1, lo: 0, hi: 5 },
+  roomseed: { fallback: seed, lo: 0, hi: 0xffffffff, integer: true },
+};
+const BUS_FIELD_NAMES = Object.keys(BUS_FIELDS);
+const UNSUPPORTED_ROOM_FIELDS = new Set(["roomtype", "ir", "irbegin", "irspeed"]);
+
+// The state of a bus after `fields` are set over `base`. A key outside
+// `also` and the bus fields is an error.
+function busState(path, base, fields, also) {
+  const state = { ...base };
+  for (const [key, v] of Object.entries(fields)) {
+    if (also.includes(key)) continue;
+    const field = BUS_FIELDS[key];
+    if (!field) {
+      fail(
+        UNSUPPORTED_ROOM_FIELDS.has(key)
+          ? `${path}.${key}: only walzer's generated room is supported, not the algorithmic room or an impulse-response sample`
+          : `${path}.${key}: not supported`,
+      );
+      continue;
+    }
+    state[key] = check(`${path}.${key}`, v, field.lo, field.hi);
+    if (field.integer && !Number.isInteger(v)) fail(`${path}.${key}: ${v} is not an integer`);
   }
+  return state;
 }
-if (bus.changes) fail("buses[0].changes: not in this slice");
-// Walzer's bus defaults: a 0.25 s delay with 0.5 feedback, so a delay send is
-// never silently dropped.
-const busDelayTime = check("buses[0].delaytime", value(bus.delaytime, 0.25), 0, 4);
-const busDelayFeedback = check("buses[0].delayfeedback", value(bus.delayfeedback, 0.5), 0, 0.98);
-// Walzer's default_room: 1.8 s, 15 kHz, 1 kHz damping, 0.1 s fade.
-const busRoomSize = check("buses[0].roomsize", value(bus.roomsize, 1.8), 0.1, 10);
-const busRoomLp = check("buses[0].roomlp", value(bus.roomlp, 15000), 30, 20000);
-const busRoomDim = check("buses[0].roomdim", value(bus.roomdim, 1000), 30, 20000);
-const busRoomPredelay = check("buses[0].roompredelay", value(bus.roompredelay, 0), 0, 1);
-const busRoomFade = check("buses[0].roomfade", value(bus.roomfade, 0.1), 0, 5);
+
+const buses = score.buses;
+if (!Array.isArray(buses) || buses.length < 1 || buses.length > MAX_BUSES) {
+  fail(`buses: needs 1..${MAX_BUSES} entries, got ${buses?.length ?? "none"}`);
+}
+const busDefaults = Object.fromEntries(BUS_FIELD_NAMES.map((key) => [key, BUS_FIELDS[key].fallback]));
+// Per bus: the state at t = 0 and the changes in time order, each holding
+// the full state from its frame on. Changes of all buses share one table.
+const busRecords = [];
+const busChangeRecords = [];
+for (let i = 0; i < (Array.isArray(buses) ? buses.length : 0); i++) {
+  const bus = buses[i] ?? {};
+  const path = `buses[${i}]`;
+  const initial = busState(path, busDefaults, bus, ["label", "changes"]);
+  const changes = value(bus.changes, []);
+  const record = { state: initial, firstChange: busChangeRecords.length, changeCount: 0 };
+  busRecords.push(record);
+  if (!Array.isArray(changes)) {
+    fail(`${path}.changes: not an array`);
+    continue;
+  }
+  if (changes.length > MAX_BUS_CHANGES) {
+    fail(`${path}.changes: ${changes.length} is more than ${MAX_BUS_CHANGES}`);
+    continue;
+  }
+  // Walzer applies changes in time order, and same-time changes in the
+  // order written; sort() is stable.
+  const timed = changes.map((change, index) => ({
+    change: change ?? {},
+    path: `${path}.changes[${index}]`,
+    t: check(`${path}.changes[${index}].t`, change?.t, 0, Math.max(0, seconds - 1e-9)),
+  }));
+  timed.sort((a, b) => a.t - b.t);
+  let state = initial;
+  for (const { change, path: changePath, t } of timed) {
+    state = busState(changePath, state, change, ["t"]);
+    // A change that rounds to the loop end lands on the last frame instead:
+    // the wrap would undo it before it could sound.
+    busChangeRecords.push({ frame: Math.min(Math.round(t * RATE), loopFrames - 1), state });
+  }
+  record.changeCount = timed.length;
+}
+// Which buses an audible event feeds a room send; filled by the event loop.
+const busRoomSends = new Set();
 
 const assets = score.assets ?? {};
 const assetIds = Object.keys(assets);
@@ -308,7 +437,7 @@ for (const [id, asset] of Object.entries(assets)) {
   let pcmOffset;
   let flags = 0;
   if (bank) {
-    const added = addToBank(bank, bytes, assetRate, frames, channels);
+    const added = await addToBank(bank, bytes, assetRate, frames, channels);
     if (added.added) bankChanged = true;
     pcmOffset = added.pcmOffset;
     flags = ASSET_IN_BANK;
@@ -328,10 +457,56 @@ for (const [id, asset] of Object.entries(assets)) {
   });
 }
 
+// The duck targets of one event. `duckbus` names the buses; each of the other
+// three gives one value for all targets or one per target, and a short array
+// repeats its last value, as in walzer. Defaults are walzer's: full depth,
+// a 0.1 s recovery and a 3 ms onset.
+function duckTargets(path, p) {
+  const list = (key) => (p[key] === undefined ? undefined : [].concat(p[key]));
+  const targets = list("duckbus");
+  if (!targets) {
+    for (const key of ["duckdepth", "duckattack", "duckonset"]) {
+      if (p[key] !== undefined) fail(`${path}.p.${key}: has no effect without duckbus`);
+    }
+    return [];
+  }
+  if (targets.length > MAX_DUCK_TARGETS) {
+    fail(`${path}.p.duckbus: ${targets.length} targets is more than ${MAX_DUCK_TARGETS}`);
+    return [];
+  }
+  const depths = list("duckdepth");
+  const attacks = list("duckattack");
+  const onsets = list("duckonset");
+  for (const [key, values] of [["duckdepth", depths], ["duckattack", attacks], ["duckonset", onsets]]) {
+    if (values && values.length === 0) fail(`${path}.p.${key}: an empty array`);
+  }
+  const pick = (key, values, i, fallback, lo, hi) => {
+    if (!values || values.length === 0) return fallback;
+    const at = Math.min(i, values.length - 1);
+    return check(`${path}.p.${key}[${at}]`, values[at], lo, hi);
+  };
+  return targets.map((target, i) => {
+    if (!Number.isInteger(target) || target < 0 || target >= busCount) {
+      fail(`${path}.p.duckbus[${i}]: ${JSON.stringify(target)} is not a bus index`);
+    }
+    return {
+      bus: Number.isInteger(target) ? target : 0,
+      depth: pick("duckdepth", depths, i, 1, 0, 1),
+      attack: pick("duckattack", attacks, i, 0.1, 0, 10),
+      onset: pick("duckonset", onsets, i, 0.003, 0, 10),
+    };
+  });
+}
+
 const events = score.events;
 if (!Array.isArray(events)) fail("events: not an array");
 if (events.length > 100000) fail(`events: ${events.length} is more than 100000`);
 const eventRecords = [];
+// Cut group numbers of the score, renumbered from 1; 0 is "no group".
+const cutGroups = new Map();
+// Duck targets of all events, in event order; an event holds a run of them.
+const duckRecords = [];
+const busCount = Array.isArray(buses) ? buses.length : 0;
 let lastT = -Infinity;
 for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
   const e = events[i];
@@ -344,8 +519,11 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
     fail(`${path}.track: ${e.track} is not a track index`);
     continue;
   }
-  if (e.bus !== undefined && e.bus !== 0) {
-    fail(`${path}.bus: this slice has one bus; bus ${e.bus} is not supported`);
+  // A missing bus is bus 0, as in walzer.
+  const busIndex = value(e.bus, 0);
+  if (!Number.isInteger(busIndex) || busIndex < 0 || busIndex >= busCount) {
+    fail(`${path}.bus: ${JSON.stringify(e.bus)} is not a bus index`);
+    continue;
   }
   const src = e.src ?? {};
   let kind;
@@ -370,18 +548,18 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
       fail(`${path}.src.sample: unknown asset ${JSON.stringify(src.sample)}`);
       continue;
     }
-    kind = 5;
+    kind = KIND_SAMPLE;
     sampleIndex = index;
     root = check(`${path}.src.root`, value(src.root, 48), -24, 151);
     // Walzer gates a looping sample even when the score leaves `gated` out.
     gated = src.gated === true || src.loop !== undefined;
     note = e.note === undefined ? -1 : check(`${path}.note`, e.note, 0, 127);
   } else if (src.wave !== undefined) {
-    if (!WAVES.has(src.wave)) {
+    kind = Object.hasOwn(WAVES, src.wave) ? WAVES[src.wave] : undefined;
+    if (kind === undefined) {
       fail(`${path}.src.wave: ${JSON.stringify(src.wave)} is not in this slice`);
       continue;
     }
-    kind = { sine: 0, triangle: 1, sawtooth: 2, square: 3, supersaw: 4, pink: 6 }[src.wave];
     note = check(`${path}.note`, value(e.note, 36), 0, 127);
     gated = true;
   } else {
@@ -391,63 +569,81 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
 
   const p = e.p ?? {};
   for (const key of Object.keys(p)) {
+    if (DUCK_PARAMS.has(key)) continue;
     if (!PARAMS.has(key)) fail(`${path}.p.${key}: not in this slice`);
-    else if (Array.isArray(p[key])) fail(`${path}.p.${key}: arrays are not in this slice`);
+    else if (Array.isArray(p[key]) && !ARRAY_PARAMS.has(key)) fail(`${path}.p.${key}: arrays are not in this slice`);
   }
-  if (kind === 5) {
-    for (const key of ["unison", "detune", "spread", "fmi", "fmh", "fmsustain", "penv"]) {
-      if (p[key] !== undefined) fail(`${path}.p.${key}: a sample source cannot use ${key}`);
+  const firstDuck = duckRecords.length;
+  duckRecords.push(...duckTargets(path, p));
+  const sample = kind === KIND_SAMPLE;
+  const oscillator = !sample && !NOISE_KINDS.has(kind);
+  if (!oscillator) {
+    // Walzer gives these to oscillators only; elsewhere they would do nothing.
+    for (const key of ["unison", "detune", "spread", "pw", "pwrate", "pwsweep", "noise"]) {
+      if (p[key] !== undefined) fail(`${path}.p.${key}: only an oscillator can use ${key}`);
     }
+  }
+  if (sample) {
     if (!gated) {
       for (const key of ["attack", "decay", "sustain", "release"]) {
         if (p[key] !== undefined) fail(`${path}.p.${key}: an ungated sample plays to its natural end`);
       }
     }
   }
-  if (kind !== 0 && (p.fmi !== undefined || p.fmh !== undefined)) {
-    fail(`${path}.p.fmi: FM is only implemented for a sine source`);
+  if (NOISE_KINDS.has(kind) && (p.fmi !== undefined || p.penv !== undefined || p.vib !== undefined)) {
+    fail(`${path}.p: a noise source has no pitch to modulate`);
   }
 
-  let gain = param(path, p, "gain", 0.8, 0, 4);
-  if (p.postgain !== undefined) gain *= param(path, p, "postgain", 1, 0, 4);
-  // Velocity is a per-note level; walzer multiplies the gain by it.
-  gain *= param(path, p, "velocity", 1, 0, 1);
+  // Velocity is a per-note level; walzer multiplies the gain by it. The
+  // postgain comes after the shapers, so it stays its own field.
+  const gain = param(path, p, "gain", 0.8, 0, 4) * param(path, p, "velocity", 1, 0, 1);
+  const postgain = param(path, p, "postgain", 1, 0, 4);
   const pan = param(path, p, "pan", 0.5, 0, 1) * 2 - 1;
   // Walzer's defaults: a synth wave sustains at 0.6 unless the event shapes its
   // own envelope, a looped sample releases over 0.1 s, and all others decay for
   // 0.05 s to a sustain of 1.
   const shaped = ["attack", "decay", "sustain", "release"].some((k) => p[k] !== undefined);
-  const synth = kind !== 5;
-  const sustainDefault = synth && !shaped ? 0.6 : 1;
-  const releaseDefault = kind === 5 && loopEnd > loopStart ? 0.1 : 0.01;
-  const attack = param(path, p, "attack", 0.001, 0.0001, 2048);
-  const decay = param(path, p, "decay", 0.05, 0.0001, 2048);
+  const sustainDefault = !sample && !shaped ? 0.6 : 1;
+  const releaseDefault = sample && loopEnd > loopStart ? 0.1 : 0.01;
+  const attack = param(path, p, "attack", 0.001, 0, 60);
+  const decay = param(path, p, "decay", 0.05, 0, 60);
   const sustain = param(path, p, "sustain", sustainDefault, 0, 1);
-  const release = param(path, p, "release", releaseDefault, 0.0001, 2048);
+  const release = param(path, p, "release", releaseDefault, 0, 60);
   const cutoff = param(path, p, "lpf", 0, 0, RATE / 2);
   // The format cannot tell "no low-pass" from "low-pass at 0 Hz", and walzer
   // silences a 0 Hz low-pass. Reject it instead of playing something else.
   if (p.lpf === 0) fail(`${path}.p.lpf: a 0 Hz low-pass is silent; omit it instead`);
   const highpass = param(path, p, "hpf", 0, 0, RATE / 2);
-  const lpEnv = param(path, p, "lpenv", 0, 0, 8);
-  const lpAttack = param(path, p, "lpattack", 0.001, 0.0001, 2048);
-  const lpDecay = param(path, p, "lpdecay", 0.001, 0.0001, 2048);
-  const lpSustain = param(path, p, "lpsustain", 1, 0, 1);
-  const lpRelease = param(path, p, "lprelease", 0.01, 0.0001, 2048);
-  const fmAmount = param(path, p, "fmi", 0, 0, 20);
-  const fmRatio = param(path, p, "fmh", 1, 0, 16);
-  const fmAttack = param(path, p, "fmattack", 0.001, 0.0001, 2048);
-  const fmDecay = param(path, p, "fmdecay", 0.001, 0.0001, 2048);
+  // Walzer's filter envelope defaults: 5 ms up, 0.1 s down to nothing. A
+  // negative depth sweeps the same range the other way.
+  const lpEnv = param(path, p, "lpenv", 0, -16, 16);
+  const lpAttack = param(path, p, "lpattack", 0.005, 0, 60);
+  const lpDecay = param(path, p, "lpdecay", 0.1, 0, 60);
+  const lpSustain = param(path, p, "lpsustain", 0, 0, 1);
+  const lpRelease = param(path, p, "lprelease", 0.01, 0, 60);
+  // Resonance in dB, the ladder's input drive, and a sine LFO on the cutoff
+  // (`lpdepth` octaves at `lprate` Hz).
+  const lpResonance = param(path, p, "lpq", 1, 0, 50);
+  const drive = param(path, p, "drive", 0, 0, 10);
+  const lpLfoRate = param(path, p, "lprate", 0, 0, 100);
+  const lpLfoDepth = param(path, p, "lpdepth", 0, -8, 8);
+  for (const key of ["lpenv", "lpq", "drive", "lprate", "lpdepth"]) {
+    if (p[key] !== undefined && p.lpf === undefined) fail(`${path}.p.${key}: has no effect without lpf`);
+  }
+  const fmAmount = param(path, p, "fmi", 0, 0, 100);
+  const fmRatio = param(path, p, "fmh", 1, 0.001, 100);
+  const fmAttack = param(path, p, "fmattack", 0, 0, 60);
+  const fmDecay = param(path, p, "fmdecay", 0, 0, 60);
   const fmSustain = param(path, p, "fmsustain", 1, 0, 1);
-  const fmRelease = param(path, p, "fmrelease", 0, 0, 2048);
-  const pitchEnv = param(path, p, "penv", 0, -24, 24);
+  const fmRelease = param(path, p, "fmrelease", 0, 0, 60);
+  const pitchEnv = param(path, p, "penv", 0, -96, 96);
   // Walzer's pitch envelope defaults: a lone attack scoops for 0.2 s; any other
   // envelope control means the event sets its own shape.
   const pitchOthers = p.pdecay !== undefined || p.psustain !== undefined || p.prelease !== undefined;
-  const pitchAttack = param(path, p, "pattack", pitchOthers ? 0 : 0.2, 0, 2048);
-  const pitchDecay = param(path, p, "pdecay", 0, 0, 2048);
+  const pitchAttack = param(path, p, "pattack", pitchOthers ? 0 : 0.2, 0, 60);
+  const pitchDecay = param(path, p, "pdecay", 0, 0, 60);
   const pitchSustain = param(path, p, "psustain", p.pdecay !== undefined ? 0 : 1, 0, 1);
-  const pitchRelease = param(path, p, "prelease", 0, 0, 2048);
+  const pitchRelease = param(path, p, "prelease", 0, 0, 60);
   const pitchAnchor = param(path, p, "panchor", pitchSustain, 0, 1);
   // Walzer's filter types: 0 = 12 dB state-variable, 1 = ladder. Its 24 dB
   // cascade is a second stage our engine does not have yet.
@@ -457,15 +653,40 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
     fail(`${path}.p.ftype: ${JSON.stringify(ftypeName)} is not in this slice`);
   }
   const pitchCurve = param(path, p, "pcurve", 0, 0, 1);
-  const shape = param(path, p, "shape", 0, 0, 1);
+  const shape = param(path, p, "shape", 0, 0, 0.999);
+  const distort = param(path, p, "distort", 0, 0, 50);
+  const distortGain = param(path, p, "distortvol", 1, 0, 10);
+  const curveName = value(p.distorttype, "scurve");
+  const distortCurve = DISTORT_CURVES.indexOf(curveName);
+  if (distortCurve < 0) fail(`${path}.p.distorttype: unknown curve ${JSON.stringify(curveName)}`);
+  const krush = param(path, p, "krush", 0, 0, 1);
+  const krushCutoff = param(path, p, "kcutoff", 1000, 20, 20000);
+  // `transient` is the attack amount, or [attack, sustain].
+  const transient = [].concat(value(p.transient, 0));
+  if (transient.length < 1 || transient.length > 2) fail(`${path}.p.transient: expected a number or [attack, sustain]`);
+  const transientAttack = check(`${path}.p.transient[0]`, value(transient[0], 0), -1, 1);
+  const transientSustain = check(`${path}.p.transient[1]`, value(transient[1], 0), -1, 1);
+  // Walzer floors the group number; any number names a group.
+  let cut = 0;
+  if (p.cut !== undefined) {
+    const group = Math.floor(check(`${path}.p.cut`, p.cut, -1e9, 1e9));
+    if (!cutGroups.has(group)) cutGroups.set(group, cutGroups.size + 1);
+    cut = cutGroups.get(group);
+  }
   const chorus = param(path, p, "chorus", 0, 0, 1);
   const room = param(path, p, "room", 0, 0, 1);
   const delay = param(path, p, "delay", 0, 0, 1);
   // Walzer gives a supersaw five unison voices unless the event says otherwise.
-  const unison = param(path, p, "unison", kind === 4 ? 5 : 1, 1, 8);
+  const unison = param(path, p, "unison", kind === WAVES.supersaw ? 5 : 1, 1, 8);
   if (!Number.isInteger(unison)) fail(`${path}.p.unison: must be an integer`);
-  const detune = param(path, p, "detune", 0, 0, 2);
-  const spread = param(path, p, "spread", 0, 0, 1);
+  // Walzer's defaults for a stack: 0.2 semitones out, 0.6 of the way wide.
+  const detune = param(path, p, "detune", 0.2, 0, 24);
+  const spread = param(path, p, "spread", 0.6, 0, 1);
+  // `pw` 0 is a square and 1 silent; `pwsweep` moves it at `pwrate` Hz.
+  const pulseWidth = param(path, p, "pw", 0.5, 0, 1);
+  const pulseRate = param(path, p, "pwrate", 0, 0, 100);
+  const pulseSweep = param(path, p, "pwsweep", 0, 0, 1);
+  const noise = param(path, p, "noise", 0, 0, 1);
   // A negative speed plays a sample backward; zero is not playable.
   const speed = param(path, p, "speed", 1, -32, 32);
   if (p.speed !== undefined && Math.abs(p.speed) < 0.05) {
@@ -481,9 +702,11 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
   const phaserSweep = param(path, p, "phasersweep", 2000, 0, RATE / 2);
   const tremolo = param(path, p, "tremolo", 0, 0, 1000);
   const tremoloDepth = param(path, p, "tremolodepth", 1, 0, 2);
-  const vib = param(path, p, "vib", 0, 0, 30);
+  const vib = param(path, p, "vib", 0, 0, 100);
   const vibmod = param(path, p, "vibmod", 0.5, 0, 24);
   const triode = param(path, p, "triode", 0, 0, 10);
+
+  if (gain * postgain > 0 && room > 0) busRoomSends.add(busIndex);
 
   const startFrames = Math.round(t * RATE);
   if (startFrames >= loopFrames) fail(`${path}.t: rounds to the end of the song`);
@@ -491,6 +714,9 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
     start: startFrames,
     dur: Math.max(1, Math.round(d * RATE)),
     track: e.track,
+    bus: busIndex,
+    firstDuck,
+    duckCount: duckRecords.length - firstDuck,
     kind,
     flags: gated ? 1 : 0,
     note,
@@ -536,15 +762,52 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
     triode,
     begin,
     end,
-    loopStart: kind === 5 ? loopStart : 0,
-    loopEnd: kind === 5 ? loopEnd : 0,
+    loopStart: sample ? loopStart : 0,
+    loopEnd: sample ? loopEnd : 0,
     phaserCenter,
     phaserRate,
     phaserDepth,
     phaserSweep,
     tremoloHz: tremolo,
     tremoloDepth,
+    postgain,
+    pulseWidth,
+    pulseRate,
+    pulseSweep,
+    noise,
+    drive,
+    lpResonance,
+    lpLfoRate,
+    lpLfoDepth,
+    distort,
+    distortGain,
+    distortCurve: Math.max(0, distortCurve),
+    krush,
+    krushCutoff,
+    transientAttack,
+    transientSustain,
+    cut,
   });
+}
+
+// The engine prepares one impulse response per distinct room setting among
+// the states of the buses that have a room send. Walzer's budget for them
+// is 16 rooms and 40 seconds of room size in total.
+const ROOM_FIELD_NAMES = ["roomsize", "roomlp", "roomdim", "roompredelay", "roomfade", "roomseed"];
+const roomSizes = new Map();
+busRecords.forEach((record, i) => {
+  if (!busRoomSends.has(i)) return;
+  const states = [record.state].concat(
+    busChangeRecords.slice(record.firstChange, record.firstChange + record.changeCount).map((c) => c.state),
+  );
+  for (const state of states) roomSizes.set(ROOM_FIELD_NAMES.map((key) => state[key]).join(" "), state.roomsize);
+});
+const roomSeconds = [...roomSizes.values()].reduce((sum, size) => sum + size, 0);
+if (roomSizes.size > MAX_ROOMS || roomSeconds > MAX_ROOM_SECONDS) {
+  fail(
+    `buses: ${roomSizes.size} distinct room settings of ${roomSeconds.toFixed(1)} s in total ` +
+      `is more than ${MAX_ROOMS} rooms or ${MAX_ROOM_SECONDS} s`,
+  );
 }
 
 if (errors.length) {
@@ -555,7 +818,10 @@ if (errors.length) {
 }
 
 const trackOffset = HEADER;
-const eventOffset = trackOffset + trackCount * TRACK;
+const busOffset = trackOffset + trackCount * TRACK;
+const busChangeOffset = busOffset + busRecords.length * BUS;
+const duckOffset = busChangeOffset + busChangeRecords.length * BUS_CHANGE;
+const eventOffset = duckOffset + duckRecords.length * DUCK;
 const assetOffset = eventOffset + eventRecords.length * EVENT;
 let pcmOffset = assetOffset + assetRecords.length * ASSET;
 if (pcmOffset & 1) pcmOffset++;
@@ -595,13 +861,14 @@ header.writeFloatLE(compressor.knee, 76);
 header.writeFloatLE(compressor.attack, 80);
 header.writeFloatLE(compressor.release, 84);
 header.writeFloatLE(compressor.makeup, 88);
-header.writeFloatLE(busDelayTime, 92);
-header.writeFloatLE(busDelayFeedback, 96);
-header.writeFloatLE(busRoomSize, 100);
-header.writeFloatLE(busRoomLp, 104);
-header.writeFloatLE(busRoomDim, 108);
-header.writeFloatLE(busRoomPredelay, 112);
-header.writeFloatLE(busRoomFade, 116);
+header.writeUInt16LE(busRecords.length, 92);
+header.writeUInt16LE(0, 94);
+header.writeUInt32LE(busOffset, 96);
+header.writeUInt32LE(busChangeRecords.length, 100);
+header.writeUInt32LE(busChangeOffset, 104);
+header.writeUInt32LE(duckRecords.length, 108);
+header.writeUInt32LE(duckOffset, 112);
+header.writeUInt32LE(seed, 116);
 header.writeUInt32LE(0, 120);
 header.writeUInt32LE(0, 124);
 
@@ -612,6 +879,37 @@ for (const track of tracks) {
   out.writeFloatLE(check(`tracks[${tracks.indexOf(track)}].intensity`, value(track.intensity, 0), 0, 1), at);
   out.writeFloatLE(check(`tracks[${tracks.indexOf(track)}].gain`, value(track.gain, 1), 0, 2), at + 4);
   at += TRACK;
+}
+const writeBusState = (state, offset) => {
+  out.writeFloatLE(state.delaytime, offset);
+  out.writeFloatLE(state.delayfeedback, offset + 4);
+  out.writeFloatLE(state.roomsize, offset + 8);
+  out.writeFloatLE(state.roomlp, offset + 12);
+  out.writeFloatLE(state.roomdim, offset + 16);
+  out.writeFloatLE(state.roompredelay, offset + 20);
+  out.writeFloatLE(state.roomfade, offset + 24);
+  out.writeUInt32LE(state.roomseed, offset + 28);
+};
+at = busOffset;
+for (const b of busRecords) {
+  writeBusState(b.state, at);
+  out.writeUInt32LE(b.firstChange, at + 32);
+  out.writeUInt16LE(b.changeCount, at + 36);
+  at += BUS;
+}
+at = busChangeOffset;
+for (const c of busChangeRecords) {
+  out.writeUInt32LE(c.frame, at);
+  writeBusState(c.state, at + 4);
+  at += BUS_CHANGE;
+}
+at = duckOffset;
+for (const d of duckRecords) {
+  out.writeUInt16LE(d.bus, at);
+  out.writeFloatLE(d.depth, at + 4);
+  out.writeFloatLE(d.attack, at + 8);
+  out.writeFloatLE(d.onset, at + 12);
+  at += DUCK;
 }
 at = eventOffset;
 for (const e of eventRecords) {
@@ -672,6 +970,27 @@ for (const e of eventRecords) {
   out.writeFloatLE(e.tremoloDepth, at + 200);
   out.writeUInt8(e.filterKind, at + 204);
   out.writeFloatLE(e.pitchCurve, at + 208);
+  out.writeUInt16LE(e.bus, at + 212);
+  out.writeUInt16LE(e.duckCount, at + 214);
+  out.writeUInt32LE(e.firstDuck, at + 216);
+  out.writeFloatLE(e.postgain, at + 220);
+  out.writeFloatLE(e.pulseWidth, at + 224);
+  out.writeFloatLE(e.pulseRate, at + 228);
+  out.writeFloatLE(e.pulseSweep, at + 232);
+  out.writeFloatLE(e.noise, at + 236);
+  out.writeFloatLE(e.drive, at + 240);
+  out.writeFloatLE(e.lpResonance, at + 244);
+  out.writeFloatLE(e.lpLfoRate, at + 248);
+  out.writeFloatLE(e.lpLfoDepth, at + 252);
+  out.writeFloatLE(e.distort, at + 256);
+  out.writeFloatLE(e.distortGain, at + 260);
+  out.writeFloatLE(e.krush, at + 264);
+  out.writeFloatLE(e.krushCutoff, at + 268);
+  out.writeFloatLE(e.transientAttack, at + 272);
+  out.writeFloatLE(e.transientSustain, at + 276);
+  out.writeUInt16LE(e.cut, at + 280);
+  out.writeUInt8(e.distortCurve, at + 282);
+  out.writeUInt8(0, at + 283);
   at += EVENT;
 }
 at = assetOffset;
@@ -697,7 +1016,8 @@ writeFileSync(outPath, out);
 if (bank && bankChanged) writeBank(bankPath, bank);
 
 console.log(
-  `${score.title ?? scorePath}: ${trackCount} tracks, ${eventRecords.length} events, ` +
+  `${score.title ?? scorePath}: ${trackCount} tracks, ${busRecords.length} buses ` +
+    `(${busChangeRecords.length} changes, ${duckRecords.length} duck targets), ${eventRecords.length} events, ` +
     `${assetRecords.length} assets, ${loopFrames} frames/loop, ${loop ? "loop" : "one-shot"}`,
 );
 console.log(`tracks: ${tracks.map((t) => t.name).join(", ")}`);
@@ -708,7 +1028,7 @@ console.log(
 );
 if (bank) {
   console.log(
-    `samples: ${bankPath} (${bank.records.length} shared, ${bank.pcm.length} PCM bytes)`,
+    `samples: ${bankPath} (${bank.records.length} shared, ${bank.pcmBytes} PCM bytes when decoded)`,
   );
 }
 

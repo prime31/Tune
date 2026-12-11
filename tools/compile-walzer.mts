@@ -1,10 +1,10 @@
 // Compile one walzer song to a self-contained Score v2 JSON.
-// This is a build-time tool. It uses the walzer compiler from references/walzer.
+// This is a build-time tool. It uses the walzer compiler from vendor/walzer.
 // Run it with the walzer install's tsx:
-//   references/walzer/node_modules/.bin/tsx tools/compile-walzer.mts song.music.js out.json
+//   vendor/walzer/node_modules/.bin/tsx tools/compile-walzer.mts song.music.js out.json
 import { readFile, writeFile } from "node:fs/promises";
-import { compileCode, nodePrepared, skippedText } from "../references/walzer/scripts/program.ts";
-import { packedScore } from "../references/walzer/src/backends/assets.ts";
+import { compileCode, nodePrepared, skippedText } from "../vendor/walzer/scripts/program.ts";
+import { packedScore } from "../vendor/walzer/src/backends/assets.ts";
 
 const [input, output] = process.argv.slice(2);
 if (!input || !output) {

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build the Goose manual-test UI through the tune package. Run from anywhere;
-# it changes to the project root itself. Override GOOSE to use another compiler.
+# Build the Goose manual-test UI through the tune package, after packing the
+# songs it lists (tools/pack-songs.mjs, which skips what is up to date). Run
+# from anywhere; it changes to the project root itself. Override GOOSE to use
+# another compiler.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,5 +24,6 @@ if [[ ! -x "$GOOSE_BIN" ]]; then
     exit 1
 fi
 
-"$GOOSE_BIN" build ui/tune_ui.goose
+node tools/pack-songs.mjs
+"$GOOSE_BIN" build examples/tune_ui/tune_ui.goose
 echo "built zig-out/bin/tune-ui"

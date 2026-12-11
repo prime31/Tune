@@ -1,3 +1,0 @@
-// The UI has no C of its own; this sidecar only puts the executable in the
-// project's bin directory, so the manual build script needs no copy step.
-output = "../zig-out/bin/tune-ui";
