@@ -111,7 +111,7 @@ struct FileInfo {
 static bool parse_file(const unsigned char* data, size_t size, struct FileInfo* info) {
     if (size < HEADER_BYTES || memcmp(data, "TUNE", 4) != 0 ||
         read_u16(data + 4) != 6) {
-        set_error("not a tune v5 file");
+        set_error("not a tune v6 file");
         return false;
     }
     info->rate = read_u32(data + 8);

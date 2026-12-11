@@ -23,7 +23,7 @@ That is the right split:
 - The packer validates once. The runtime cannot see an unsupported control.
 - A version number fails a mismatch at load instead of changing the song.
 - The binary is smaller than the JSON for the same PCM. The smoke score is
-  188,206 bytes; 167,534 of that is PCM.
+  189,006 bytes; 167,534 of that is PCM.
 - Many songs can share one copy of the samples, so 100 songs do not hold 100
   copies of the same PCM.
 
@@ -72,8 +72,8 @@ node tools/tunepack.mjs fixtures/smoke.score.json fixtures/bank/smoke.tune \
 ```
 
 The bank is written once and grows only with samples it does not hold yet. A
-song packed this way is a few kilobytes: the smoke song is 20,672 bytes instead
-of 188,206. Load the bank before the song with `tune_set_bank` in C,
+song packed this way is a few kilobytes: the smoke song is 21,472 bytes instead
+of 189,006. Load the bank before the song with `tune_set_bank` in C,
 `tune::set_bank` in Goose, or `tune::host_set_bank` for the device host. A
 banked song fails with a clear error if its bank is missing or does not match.
 
@@ -85,8 +85,8 @@ for score in scores/*.score.json; do
 done
 ```
 
-The three example songs that use samples share one 10.9 MB bank; `servus.tune`
-stays inline at 2,827,772 bytes. Setting or clearing a bank unloads the current
+The four example songs that use samples share one 19.0 MB bank; `servus.tune`
+stays inline at 2,827,972 bytes. Setting or clearing a bank unloads the current
 song, so nothing keeps reading bytes that went away.
 
 Play the song through the audio device:
@@ -176,8 +176,8 @@ cc -std=c99 -Iinclude tests/host.c zig-out/lib/libtune.a -lm -o /tmp/tune-host
 /tmp/tune-host fixtures/smoke.tune
 ```
 
-A ReleaseSmall build of the core is 29,449 bytes of macOS arm64 `__text` and a
-42,064-byte static archive. The native `tune-play` binary is 87,544 bytes and
+A ReleaseSmall build of the core is 21,888 bytes of macOS arm64 `__text` and a
+69,232-byte static archive. The native `tune-play` binary is 121,016 bytes and
 contains the CoreAudio backend. It links libc/libm for `sin`, `exp` and `pow`.
 Cross-builds of the library work for Linux aarch64, Windows x86_64 and wasm32;
 the hosted WAV CLI is skipped for wasm.
@@ -190,48 +190,58 @@ when a song asks for something this slice cannot play.
 | Area | Supported |
 |---|---|
 | Sources | `sine`, `triangle`, `sawtooth`, `square`, `supersaw`, pink noise, mono/stereo PCM samples, inline or from a shared bank |
-| Waves | gain, velocity, pan, ADSR, two-pole low-pass and high-pass with 1 dB resonance, filter envelope, unison, detune, spread, shape, triode, chorus, phaser, tremolo |
-| Pitch/FM | pitch ADSR with anchor, vibrato; sine FM with its own ADSR |
+| Waves | gain, velocity, pan, ADSR, 12 dB state-variable (1 dB resonance) or ladder low-pass, two-pole high-pass, filter envelope, unison, detune, spread, shape, triode, chorus, phaser, tremolo |
+| Pitch/FM | pitch ADSR with anchor and `pcurve`, vibrato; sine FM with its own ADSR |
 | Samples | root note, gated playback, playback speed (negative plays backward), begin/end region, loop points, Hermite interpolation, gain, velocity, pan (stereo gain-compensated), filters, room/delay sends |
 | Music | 32 tracks, intensity and gain, seamless loop, one-shot tail, 64 voices |
-| Bus | exactly one: delay and a small Freeverb-style room |
+| Bus | exactly one: delay, a small Freeverb-style room and a room fade |
 | Master | gain, DC high-pass, compressor, soft limiter, live one-pole low-pass and high-pass |
 | Host | `tune-play` and the Goose `tune.host` module use sokol_audio; `tune-ui` uses Goose's `ui`. CoreAudio was built and run here. |
-| Not yet | multiple buses and ducking, convolution reverb, wavetables, white/brown noise, SFX banks, voice handles |
+| Not yet | a 24 dB filter, multiple buses and ducking, convolution reverb, wavetables, white/brown noise, SFX banks, voice handles |
 
 The packer rejects unsupported fields instead of dropping them. It also
-rejects a second bus, unknown waves and controls outside this table.
+rejects a second bus, unknown waves, the `24db` filter type and controls
+outside this table.
 
 ## Checks
 
 - `servus-astra` packs with no errors: 25 events, 3 stereo assets, one bus.
 - Its 19.2 s one-shot render at intensity 0.7 has peak 0.7442, RMS 0.1160 and
   no clipped samples. Walzer's own render has peak 0.732, RMS 0.1294. The
-  10 ms RMS envelopes correlate at 0.845, and the level is 0.896 of the
+  10 ms RMS envelopes correlate at 0.843, and the level is 0.896 of the
   reference. The dry stems match at 1.01, so the gap is the room: walzer's
   generated impulse is dense, the comb tank is not.
 - The smoke 20 s loop has RMS 0.18208 in the first pass and 0.18214 in the
-  second; the boundary delta is 0.
+  second; no sample step at the loop boundary is above 1 LSB.
 - Smoke intensity gives RMS 0.17674 at 0.0, 0.17996 at 0.3 and 0.18207 at 0.6.
   Servus gives 0.10407 at 0.3 and 0.11594 at 0.7; its highest layer is fully in
   above 0.6, so 0.9 is the same as 0.7.
 - The C ABI host reports peak 0.8508, RMS 0.1786 and 6 active voices on smoke.
 - `dahoam-astra` and `dahoam-fable` pack with velocity, playback speed,
-  vibrato and triode. A 36 s render of each is peak 0.7734 and 0.8583. Against
-  walzer's native renderer the 10 ms envelopes correlate 0.983 and 0.979, and
-  the RMS is 1.019 and 0.990 of the reference; both play in the UI with 5 and
+  vibrato and triode. A 36 s render of each is peak 0.7742 and 0.8585. Against
+  walzer's native renderer the 10 ms envelopes correlate 0.984 and 0.981, and
+  the RMS is 1.017 and 0.990 of the reference; both play in the UI with 5 and
   6 voices.
 - `servus-fable` packs with phaser, tremolo, sample loops, reverse playback,
   pink noise and shape on samples: 5 tracks, 91 events, 10 assets and
-  1,440,000 frames one-shot. The file is 19,052 bytes with its samples in the
-  shared bank. Its 30 s render at 0.7 is peak 0.8906, RMS 0.1395. Against
-  walzer it is 0.998 of the reference RMS and the 10 ms envelopes correlate
-  0.895. Per track: swell 0.90, pad 0.87, boom 1.18, glass 0.83, bells 0.80.
+  1,440,000 frames one-shot. The file is 19,780 bytes with its samples in the
+  shared bank. Its 30 s render at 0.7 is peak 0.8905, RMS 0.1393. Against
+  walzer it is 0.996 of the reference RMS and the 10 ms envelopes correlate
+  0.896. Per track: swell 0.90, pad 0.87, boom 1.18, glass 0.83, bells 0.80.
   The boom is a sustained low sine plus gong, so the comb room builds up more
   than walzer's dense impulse; the short bell hits get less early energy.
-- The UI lists `fixtures/` and `fixtures/examples/`: five songs in total. The
-  three sample-based examples share one 10.9 MB bank and are 75,224, 139,148
-  and 19,052 bytes; `servus.tune` is inline.
+- `servus-neon` packs with a ladder filter, a bent pitch envelope, a room fade
+  and unison on a sine: 5 tracks, 146 events, 19 assets, 24 s one-shot. The
+  file is 31,728 bytes with its samples in the shared bank. Its 24 s render at
+  0.7 is peak 0.8211, RMS 0.1380. Against walzer the 10 ms envelopes correlate
+  0.899 and the RMS is 0.940 of the reference. Per track: bass 1.02, pad 0.98,
+  swell 0.88, bells 0.86, chimes 0.80. The bells stem matches its dry reference
+  at 1.00, so the short room sends are the gap. The pad's 0.72 correlation is
+  likely its unison-7 supersaw: walzer starts those oscillators at random
+  phases, this engine at zero.
+- The UI lists `fixtures/` and `fixtures/examples/`: six songs in total. The
+  four sample-based examples share one 19.0 MB bank and are 78,152, 144,580,
+  19,780 and 31,728 bytes; `servus.tune` is inline.
 - `tune-play` opened CoreAudio at 48 kHz and played `servus-astra`; a 3 s run
   pushed 2.90 s of audio and stopped on `SIGINT`. A short one-shot stopped by
   itself at 1.54 s, and a loop stopped on `SIGINT` after 1.96 s. A forced
@@ -249,7 +259,7 @@ rejects a second bus, unknown waves and controls outside this table.
   Hz for the file and device on this machine.
 - A filtered 27 s render of `servus-astra` changes the output: open RMS
   0.0994, low-pass 800 Hz 0.0850, high-pass 300 Hz 0.0704.
-- `zig build test` runs seventeen checks: ADSR timing, soft-limiter
+- `zig build test` runs twenty-one checks: ADSR timing, soft-limiter
   transparency, the initial finished state, the finish transition, header
   rejection, sample playback speed, a looped sample that outlives its end, a
   room that rings after its voice ends, the triode curve, whether triode
@@ -259,13 +269,13 @@ rejects a second bus, unknown waves and controls outside this table.
 - The C99 and C++ headers compile, and `include/tune.h` exports seventeen
   public functions, including `tune_set_bank` and `tune_clear_bank`. `include/goose_tune.h` and `include/goose_host.h` add the Goose
   wrappers.
-- A banked smoke song is 20,672 bytes. It renders byte-identical audio to the
-  188,206-byte inline song. Without its bank the load fails with `song needs a
+- A banked smoke song is 21,472 bytes. It renders byte-identical audio to the
+  189,006-byte inline song. Without its bank the load fails with `song needs a
   sample bank`.
 - `goose build tests/tune_goose_bank_smoke.goose` and a run of it load a
-  167,662-byte bank and a 20,672-byte song, render a non-zero peak, and load the
+  167,662-byte bank and a 21,472-byte song, render a non-zero peak, and load the
   same song through the host.
-- The loader rejects a non-`.tune` blob with `not a tune v5 file`.
+- The loader rejects a non-`.tune` blob with `not a tune v6 file`.
 
 The room is a four-comb Freeverb tank, not walzer's generated convolution
 impulse. Its tail length and level are in the right range, but the density is

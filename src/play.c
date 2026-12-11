@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
     }
     if (size < TUNE_HEADER_BYTES || memcmp(data, "TUNE", 4) != 0 ||
         read_u16(data + 4) != 6) {
-        fprintf(stderr, "%s is not a tune v5 file\n", song_path);
+        fprintf(stderr, "%s is not a tune v6 file\n", song_path);
         free(data);
         return 4;
     }

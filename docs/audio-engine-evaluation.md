@@ -633,29 +633,32 @@ Measured on this machine:
 | Smoke song | 6 tracks, 100 events, 2 intensity layers |
 | Assets | 3 inline sample assets |
 | Smoke loop | 418,909 frames at 48 kHz (8.727 s) |
-| Smoke `.tune` | 188,206 bytes, 167,534 bytes PCM |
-| Smoke `.tune`, samples in a bank | 20,672 bytes, 0 PCM |
+| Smoke `.tune` | 189,006 bytes, 167,534 bytes PCM |
+| Smoke `.tune`, samples in a bank | 21,472 bytes, 0 PCM |
 | Bank for the smoke song | 167,662 bytes, 3 shared samples |
 | `servus-astra` `.tune` | 2,827,772 bytes, 2,822,400 bytes PCM, one-shot |
-| `dahoam-astra` `.tune` | 75,224 bytes, 0 PCM, 35.6 s one-shot |
-| `dahoam-fable` `.tune` | 139,148 bytes, 0 PCM, 35.6 s one-shot |
-| `servus-fable` `.tune` | 19,052 bytes, 0 PCM, 30 s one-shot |
-| Example shared bank | 10,948,542 bytes, 25 samples for three songs |
-| Core macOS arm64 `__text` | 21,132 bytes (ReleaseSmall) |
-| Static archive | 64,352 bytes (ReleaseSmall) |
-| Native `tune-play` | 104,440 bytes, CoreAudio backend |
+| `dahoam-astra` `.tune` | 78,152 bytes, 0 PCM, 35.6 s one-shot |
+| `dahoam-fable` `.tune` | 144,580 bytes, 0 PCM, 35.6 s one-shot |
+| `servus-fable` `.tune` | 19,780 bytes, 0 PCM, 30 s one-shot |
+| `servus-neon` `.tune` | 31,728 bytes, 0 PCM, 24 s one-shot |
+| Example shared bank | 18,963,556 bytes, 37 samples for four songs |
+| Core macOS arm64 `__text` | 21,888 bytes (ReleaseSmall) |
+| Static archive | 69,232 bytes (ReleaseSmall) |
+| Native `tune-play` | 121,016 bytes, CoreAudio backend |
 | C ABI host, smoke | peak 0.8508, RMS 0.1786, 6 active voices |
 | C ABI host, servus | peak 0.0693, 3 active voices at 0.53 s |
-| Loop check | 20 s passes RMS 0.18208 and 0.18214; boundary delta 0 |
+| Loop check | 20 s passes RMS 0.18208 and 0.18214; boundary step at most 1 LSB |
 | Smoke intensity | RMS 0.17674 at 0.0, 0.17996 at 0.3, 0.18207 at 0.6 |
 | Servus intensity | RMS 0.10407 at 0.3, 0.11594 at 0.7, 0.11594 at 0.9 |
-| Servus full render | peak 0.7442, RMS 0.1160 at 0.7; no clipped samples |
-| Walzer reference | peak 0.732, RMS 0.1294; 10 ms envelope correlation 0.845 |
-| Dahoam render | astra peak 0.7734, RMS 0.1452; fable peak 0.8583, RMS 0.1360 |
+| Servus full render | peak 0.7442, RMS 0.1159 at 0.7; no clipped samples |
+| Walzer reference | peak 0.732, RMS 0.1294; 10 ms envelope correlation 0.843 |
+| Dahoam render | astra peak 0.7742, RMS 0.1452; fable peak 0.8585, RMS 0.1361 |
 | Walzer dahoam | astra peak 0.777, RMS 0.1426; fable peak 0.854, RMS 0.1373 |
-| Dahoam envelopes | 10 ms correlation 0.983 and 0.979; RMS ratio 1.019 and 0.990 |
-| Servus-fable render | peak 0.8906, RMS 0.1395 at 0.7 |
-| Walzer servus-fable | RMS 0.1398; 10 ms envelope correlation 0.895; RMS ratio 0.998 |
+| Dahoam envelopes | 10 ms correlation 0.984 and 0.981; RMS ratio 1.017 and 0.990 |
+| Servus-fable render | peak 0.8905, RMS 0.1393 at 0.7 |
+| Walzer servus-fable | RMS 0.1398; 10 ms envelope correlation 0.896; RMS ratio 0.996 |
+| Servus-neon render | peak 0.8211, RMS 0.1380 at 0.7 |
+| Walzer servus-neon | RMS 0.1468; 10 ms envelope correlation 0.899; RMS ratio 0.940 |
 | Validator check | `servus-astra.json` packs with no errors |
 
 The runtime has no JSON parser and no string table. The packer reads JSON at
@@ -665,29 +668,38 @@ strings only in the build log. The format is in
 
 The slice supports sine, triangle, sawtooth, square, supersaw, pink noise,
 inline mono and stereo samples, gain, pan, ADSR, low-pass and high-pass with
-envelopes, pitch and FM envelopes, shape, chorus, one delay/room bus, track
+envelopes, a switchable ladder low-pass, a bent pitch envelope (`pcurve`), pitch
+and FM envelopes, shape, chorus, one delay/room bus with a room fade, track
 intensity, looping, a master compressor and soft limiter, velocity, sample
 playback speed (including reverse), sample begin/end regions and loop points,
 Hermite resampling, vibrato, triode saturation, phaser and tremolo. Samples can
 live in the song or in one shared sample bank, so many songs store the same PCM
-once. It does not yet support multiple buses or ducking, convolution reverb,
-SFX banks, wavetables, distortion, bitcrush, white/brown noise or voice
-handles. The packer rejects those features; it does not drop them.
+once. It does not yet support a 24 dB filter cascade, multiple buses or ducking,
+convolution reverb, SFX banks, wavetables, distortion, bitcrush, white/brown
+noise or voice handles. The packer rejects those features; it does not drop them.
 
 The official `servus-astra.json` example now plays. It uses 25 events, 3 stereo
 assets, one bus with delay and room, a master compressor, filter envelopes and
-FM. Its 10 ms envelope follows the walzer reference with correlation 0.845. The
+FM. Its 10 ms envelope follows the walzer reference with correlation 0.843. The
 remaining gap is the room's density: this slice uses a four-comb algorithmic
 room, not walzer's generated convolution impulse. Sustained low notes build up
 more and short bright hits get less early energy. That is a known approximation,
 not a silent drop.
+
+The `servus-neon` example adds its ladder filter, bent pitch curve and room
+fade. Its 24 s render is 0.940 of the reference RMS with a 0.899 envelope
+correlation. Per track, bass is 1.02, pad 0.98, swell 0.88, bells 0.86 and
+chimes 0.80. The bells stem matches its dry reference at 1.00; the pad's dry
+stem is 1.19 and its 0.72 correlation likely comes from its unison-7 supersaw:
+walzer starts those oscillators at random phases, this engine at zero. The short room
+sends are the remaining gap.
 
 A native `tune-play` host now feeds the engine to sokol_audio. It uses the push
 model, so `tune_render` stays on the main thread and the audio backend only
 consumes the ring buffer. On this Mac it opened CoreAudio at 48 kHz, pushed 2.90 s of audio in a
 3 s run, stopped on `SIGINT`, stopped a short one-shot by itself and stopped a
 loop on `SIGINT`. A forced 44.1 kHz device path resampled a 48 kHz file.
-`zig build test` runs seventeen checks. Sokol is the right fit here: one small header, the
+`zig build test` runs twenty-one checks. Sokol is the right fit here: one small header, the
 platform backends already exist, and the engine stays device-free. MiniAudio is
 the main alternative; it has more features such as decoding and device change
 handling, but it is larger and not needed for this playback path.

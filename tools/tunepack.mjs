@@ -12,7 +12,7 @@
 // Supported:
 //   waves: sine, triangle, sawtooth, square, supersaw, pink noise
 //   samples: mono/stereo inline PCM, root, gated, begin/end, loop, reverse
-//   one music bus with delay and a Freeverb-style room
+//   one music bus with delay, a Freeverb-style room and a room fade
 //   filter envelope, 12 dB or ladder filter, pitch envelope with pcurve,
 //   FM on sine, shape, chorus, phaser, tremolo, bus room fade
 //   master DC, compressor and soft clip
@@ -259,11 +259,12 @@ if (bus.changes) fail("buses[0].changes: not in this slice");
 // never silently dropped.
 const busDelayTime = check("buses[0].delaytime", value(bus.delaytime, 0.25), 0, 4);
 const busDelayFeedback = check("buses[0].delayfeedback", value(bus.delayfeedback, 0.5), 0, 0.98);
-const busRoomSize = check("buses[0].roomsize", value(bus.roomsize, 0), 0, 10);
-const busRoomLp = check("buses[0].roomlp", value(bus.roomlp, 20000), 30, 20000);
-const busRoomDim = check("buses[0].roomdim", value(bus.roomdim, 20000), 30, 20000);
+// Walzer's default_room: 1.8 s, 15 kHz, 1 kHz damping, 0.1 s fade.
+const busRoomSize = check("buses[0].roomsize", value(bus.roomsize, 1.8), 0.1, 10);
+const busRoomLp = check("buses[0].roomlp", value(bus.roomlp, 15000), 30, 20000);
+const busRoomDim = check("buses[0].roomdim", value(bus.roomdim, 1000), 30, 20000);
 const busRoomPredelay = check("buses[0].roompredelay", value(bus.roompredelay, 0), 0, 1);
-const busRoomFade = check("buses[0].roomfade", value(bus.roomfade, 0), 0, 5);
+const busRoomFade = check("buses[0].roomfade", value(bus.roomfade, 0.1), 0, 5);
 
 const assets = score.assets ?? {};
 const assetIds = Object.keys(assets);
@@ -440,9 +441,12 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
   const fmSustain = param(path, p, "fmsustain", 1, 0, 1);
   const fmRelease = param(path, p, "fmrelease", 0, 0, 2048);
   const pitchEnv = param(path, p, "penv", 0, -24, 24);
-  const pitchAttack = param(path, p, "pattack", 0.001, 0.0001, 2048);
-  const pitchDecay = param(path, p, "pdecay", 0.001, 0.0001, 2048);
-  const pitchSustain = param(path, p, "psustain", 1, 0, 1);
+  // Walzer's pitch envelope defaults: a lone attack scoops for 0.2 s; any other
+  // envelope control means the event sets its own shape.
+  const pitchOthers = p.pdecay !== undefined || p.psustain !== undefined || p.prelease !== undefined;
+  const pitchAttack = param(path, p, "pattack", pitchOthers ? 0 : 0.2, 0, 2048);
+  const pitchDecay = param(path, p, "pdecay", 0, 0, 2048);
+  const pitchSustain = param(path, p, "psustain", p.pdecay !== undefined ? 0 : 1, 0, 1);
   const pitchRelease = param(path, p, "prelease", 0, 0, 2048);
   const pitchAnchor = param(path, p, "panchor", pitchSustain, 0, 1);
   // Walzer's filter types: 0 = 12 dB state-variable, 1 = ladder. Its 24 dB
@@ -457,7 +461,8 @@ for (let i = 0; i < (Array.isArray(events) ? events.length : 0); i++) {
   const chorus = param(path, p, "chorus", 0, 0, 1);
   const room = param(path, p, "room", 0, 0, 1);
   const delay = param(path, p, "delay", 0, 0, 1);
-  const unison = param(path, p, "unison", 1, 1, 8);
+  // Walzer gives a supersaw five unison voices unless the event says otherwise.
+  const unison = param(path, p, "unison", kind === 4 ? 5 : 1, 1, 8);
   if (!Number.isInteger(unison)) fail(`${path}.p.unison: must be an integer`);
   const detune = param(path, p, "detune", 0, 0, 2);
   const spread = param(path, p, "spread", 0, 0, 1);

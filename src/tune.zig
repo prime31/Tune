@@ -446,7 +446,7 @@ pub const Tune = struct {
         const bank_table = self.bank_table;
         const bank_pcm = self.bank_pcm;
         const h = parseHeader(bytes) orelse {
-            self.setError("not a tune v5 file");
+            self.setError("not a tune v6 file");
             return false;
         };
         if (h.sample_rate != self.sample_rate) {
@@ -628,12 +628,11 @@ pub const Tune = struct {
                 dry_r += r;
                 // A bus room fade shapes each voice's room send, like the fade
                 // in walzer's generated impulse response.
-                const fade = if (self.room_fade > 0)
-                    @min(1, @as(f32, @floatFromInt(voice.age)) / (self.room_fade * sr))
-                else
-                    1;
-                room_l += l * voice.room_send * fade;
-                room_r += r * voice.room_send * fade;
+                if (voice.room_send > 0) {
+                    const fade = roomFade(voice.age, self.room_fade, sr);
+                    room_l += l * voice.room_send * fade;
+                    room_r += r * voice.room_send * fade;
+                }
                 delay_l += l * voice.delay_send;
                 delay_r += r * voice.delay_send;
                 chorus_in += (l + r) * 0.5 * voice.chorus;
@@ -871,7 +870,8 @@ pub const Tune = struct {
                 sr * 0.48,
             );
             if (voice.filter_kind == 1) {
-                voice.ladder_coef = ladderCoef(hz, 0, sr);
+                // Walzer's ladder takes the same 1 dB resonance control.
+                voice.ladder_coef = ladderCoef(hz, 1, sr);
             } else {
                 voice.lp_coef = svfCoef(hz, FILTER_Q, sr);
             }
@@ -988,16 +988,16 @@ pub const Tune = struct {
                 voice.fm_sustain,
                 voice.fm_release,
             );
-            var pitch_env = adsr(
+            // Walzer's pcurve bends each segment of the pitch envelope.
+            const pitch_env = adsrCurved(
                 t,
                 gate,
                 voice.pitch_attack,
                 voice.pitch_decay,
                 voice.pitch_sustain,
                 voice.pitch_release,
+                voice.pitch_curved,
             );
-            // Walzer's pcurve bends the pitch envelope (fast at first).
-            if (voice.pitch_curved) pitch_env = bend(pitch_env);
             const freq = voice.base_freq * std.math.pow(
                 f32,
                 2,
@@ -1240,7 +1240,11 @@ fn validEvent(e: Event, track_count: u16, asset_count: u16, sr: u32, loop_frames
     if (!finite(e.lp_sustain) or e.lp_sustain < 0 or e.lp_sustain > 1) return false;
     if (!positive(e.fm_attack) or !positive(e.fm_decay) or !finite(e.fm_release) or e.fm_release < 0) return false;
     if (!finite(e.fm_sustain) or e.fm_sustain < 0 or e.fm_sustain > 1) return false;
-    if (!positive(e.pitch_attack) or !positive(e.pitch_decay) or !finite(e.pitch_release) or e.pitch_release < 0) return false;
+    // A pitch envelope may have a zero-length attack or decay; walzer's
+    // defaults use both.
+    if (!finite(e.pitch_attack) or e.pitch_attack < 0 or
+        !finite(e.pitch_decay) or e.pitch_decay < 0 or
+        !finite(e.pitch_release) or e.pitch_release < 0) return false;
     if (!finite(e.pitch_sustain) or e.pitch_sustain < 0 or e.pitch_sustain > 1) return false;
     if (!finite(e.pitch_anchor) or e.pitch_anchor < 0 or e.pitch_anchor > 1) return false;
     if (e.filter_kind > 1) return false;
@@ -1292,9 +1296,42 @@ fn ampEnvelope(voice: *const Voice, sr: f32) f32 {
 }
 
 // Walzer's exponential envelope segment: 1 - e^(-5x), normalized to 1.
+// Walzer's room fade is a cosine rise from 0 to 1 over `fade` seconds.
+fn roomFade(age: u64, fade: f32, sr: f32) f32 {
+    if (fade <= 0) return 1;
+    const x = @as(f32, @floatFromInt(age)) / (fade * sr);
+    if (x >= 1) return 1;
+    return 0.5 * (1 - @cos(std.math.pi * x));
+}
+
 fn bend(x: f32) f32 {
     const scale: f32 = 1.0 / (1.0 - @exp(-5.0));
     return (1.0 - @exp(-5.0 * x)) * scale;
+}
+
+fn adsrCurved(
+    t: f32,
+    gate: f32,
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+    curved: bool,
+) f32 {
+    if (t < attack) {
+        const x = t / @max(attack, 0.0001);
+        return if (curved) bend(x) else x;
+    }
+    if (t < attack + decay) {
+        const x = (t - attack) / @max(decay, 0.0001);
+        const k = if (curved) bend(x) else x;
+        return 1 + (sustain - 1) * k;
+    }
+    if (t < gate) return sustain;
+    const x = (t - gate) / @max(release, 0.0001);
+    if (x >= 1) return 0;
+    const k = if (curved) bend(x) else x;
+    return sustain * (1 - k);
 }
 
 fn adsr(t: f32, gate: f32, attack: f32, decay: f32, sustain: f32, release: f32) f32 {
@@ -1899,6 +1936,56 @@ fn buildRoomSong(out: *[400]u8) void {
     putU32(out, 112, 0x3c23d70a); // pre-delay 0.01 s
     putU32(out, HEADER_SIZE + TRACK_SIZE + 16, 0x40400000); // gain 3, so the tail is measurable
     putU32(out, HEADER_SIZE + TRACK_SIZE + 120, 0x3f800000); // room send 1
+}
+
+test "a room fade softens the start of the tail" {
+    var fast: [400]u8 = undefined;
+    var faded: [400]u8 = undefined;
+    buildRoomSong(&fast);
+    buildRoomSong(&faded);
+    putU32(&faded, 116, 0x3e4ccccd); // room fade 0.2 s
+    const a = Tune.create(48000) orelse return error.OutOfMemory;
+    defer a.destroy();
+    const b = Tune.create(48000) orelse return error.OutOfMemory;
+    defer b.destroy();
+    try std.testing.expect(a.loadMusic(&fast));
+    try std.testing.expect(b.loadMusic(&faded));
+    var out_a: [24000]f32 = @splat(0);
+    var out_b: [24000]f32 = @splat(0);
+    a.render(&out_a);
+    b.render(&out_b);
+    var early_a: f64 = 0;
+    var early_b: f64 = 0;
+    for (out_a[4800..14400]) |v| early_a += v * v;
+    for (out_b[4800..14400]) |v| early_b += v * v;
+    try std.testing.expect(early_b < early_a * 0.9);
+}
+
+test "the ladder filter is stable" {
+    var l: Ladder = .{};
+    const c = ladderCoef(1000, 1, 48000);
+    var peak: f32 = 0;
+    for (0..48000) |i| {
+        const y = ladderTick(&l, c, if (i < 48) 1 else 0);
+        peak = @max(peak, @abs(y));
+    }
+    try std.testing.expect(std.math.isFinite(peak));
+    try std.testing.expect(peak < 2);
+}
+
+test "the curved pitch envelope bends its segments" {
+    const linear = adsr(0.5, 2, 0, 1, 0, 1);
+    const curved = adsrCurved(0.5, 2, 0, 1, 0, 1, true);
+    try std.testing.expect(curved < linear * 0.2);
+}
+
+test "a file with an unsupported filter type is rejected" {
+    var song: [400]u8 = undefined;
+    buildTestSong(&song, false);
+    song[HEADER_SIZE + TRACK_SIZE + 204] = 2; // 24 dB cascade
+    const t = Tune.create(48000) orelse return error.OutOfMemory;
+    defer t.destroy();
+    try std.testing.expect(!t.loadMusic(&song));
 }
 
 test "the room keeps ringing after the voice ends" {
