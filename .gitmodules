@@ -1,0 +1,3 @@
+[submodule "vendor/walzer"]
+	path = vendor/walzer
+	url = https://github.com/DominikScholz/walzer.git

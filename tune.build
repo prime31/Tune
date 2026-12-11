@@ -1,0 +1,3 @@
+// The native part of the tune package. CMake builds the Zig core and the C
+// Goose wrappers; Goose links the target's whole link closure.
+cmake_target = "tune";
