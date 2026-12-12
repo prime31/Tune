@@ -60,8 +60,7 @@ struct State {
 
     spatial_sound: tune::Sound,
     spatial_voice: tune::Voice,
-    spatial_x: f32 = 10.0,
-    spatial_z: f32 = 0.0,
+    spatial_at: float3 = float3 { 10.0, 0.0, 0.0 },
 }
 
 fn number(x: f64, decimals: i64) -> u8[>..] {
@@ -367,35 +366,35 @@ fn cue_panel(ctx: ui::Context, s: State&) {
               ui::TEXT_LEFT);
 }
 
-// A looping source on the ground plane (x right, -z ahead), heard by the
+// A looping source in the world (x right, y up, -z ahead), heard by the
 // listener at the origin facing -z: it fades with its distance and pans to
 // its side.
 fn spatial_panel(ctx: ui::Context, s: State&) {
     let row: f32[2] = [0.25, 0.75];
     ui::layout_row(ctx, ui::DYNAMIC, 24.0, row);
     var moved = false;
-    ui::label(ctx, str("source x ", number(s.spatial_x, 1)), ui::TEXT_LEFT);
-    if ui::slider_float(ctx, -SPATIAL_REACH, s.spatial_x, SPATIAL_REACH, 0.5) { moved = true; }
-    ui::label(ctx, str("source z ", number(s.spatial_z, 1)), ui::TEXT_LEFT);
-    if ui::slider_float(ctx, -SPATIAL_REACH, s.spatial_z, SPATIAL_REACH, 0.5) { moved = true; }
-    if moved { tune::set_position(s.spatial_voice, float3 { s.spatial_x, 0.0, s.spatial_z }); }
+    ui::label(ctx, str("source x ", number(s.spatial_at.x, 1)), ui::TEXT_LEFT);
+    if ui::slider_float(ctx, -SPATIAL_REACH, s.spatial_at.x, SPATIAL_REACH, 0.5) { moved = true; }
+    ui::label(ctx, str("source y ", number(s.spatial_at.y, 1)), ui::TEXT_LEFT);
+    if ui::slider_float(ctx, -SPATIAL_REACH, s.spatial_at.y, SPATIAL_REACH, 0.5) { moved = true; }
+    ui::label(ctx, str("source z ", number(s.spatial_at.z, 1)), ui::TEXT_LEFT);
+    if ui::slider_float(ctx, -SPATIAL_REACH, s.spatial_at.z, SPATIAL_REACH, 0.5) { moved = true; }
+    if moved { tune::set_position(s.spatial_voice, s.spatial_at); }
 
     ui::layout_row_dynamic(ctx, 24.0, 2);
     if tune::alive(s.spatial_voice) {
         if ui::button_label(ctx, "Stop source") { tune::stop(s.spatial_voice, FADE); }
     } else if ui::button_label(ctx, "Play source") {
-        s.spatial_voice = tune::play_at(s.spatial_sound, float3 { s.spatial_x, 0.0, s.spatial_z },
-                                        tune::PlayOptions { bus: tune::AMBIENCE,
-                                                            looping: true, fade_in: FADE });
+        s.spatial_voice = tune::play_at(s.spatial_sound, s.spatial_at,
+            tune::PlayOptions { bus: tune::AMBIENCE, looping: true, fade_in: FADE });
     }
     if ui::button_label(ctx, "Source to listener") {
-        s.spatial_x = 0.0;
-        s.spatial_z = 0.0;
-        tune::set_position(s.spatial_voice, float3_0);
+        s.spatial_at = float3_0;
+        tune::set_position(s.spatial_voice, s.spatial_at);
     }
 
-    let distance = sqrt(s.spatial_x * s.spatial_x + s.spatial_z * s.spatial_z);
-    let side = if s.spatial_x < 0.0 { "left" } else if s.spatial_x > 0.0 { "right" }
+    let distance = length(s.spatial_at);
+    let side = if s.spatial_at.x < 0.0 { "left" } else if s.spatial_at.x > 0.0 { "right" }
                else { "centre" };
     ui::layout_row_dynamic(ctx, 20.0, 1);
     ui::label(ctx, str("listener at the origin facing -z; source ", number(distance, 1), " away, ", side),
