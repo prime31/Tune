@@ -1,0 +1,22 @@
+.{
+    .name = .tune,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0x51859192845a746a,
+    .dependencies = .{},
+    // What a fetched copy needs: the module in `build.zig`, the Zig and C
+    // sources, and the Goose and CMake packages for the other languages.
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "include",
+        "vendor/stb_vorbis.c",
+        "vendor/sokol_audio.h",
+        "tune.goose",
+        "walzer.goose",
+        "tune.build",
+        "CMakeLists.txt",
+        "README.md",
+    },
+}

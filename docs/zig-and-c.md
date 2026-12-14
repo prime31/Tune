@@ -2,9 +2,16 @@
 
 ## Zig
 
-Depend on the library module rooted at `src/lib.zig`. `build.zig` shows how
-to set it up: it needs libc and the vendored C. It exposes `tune` (the song
-core) and `audio` (the engine).
+`build.zig.zon` makes the repo a Zig package, and `build.zig` exports the module `tune`, rooted at
+`src/lib.zig`. The module brings libc, the vendored C and the system libraries, so the dependency needs no
+setup of its own. It exposes `tune` (the song core) and `audio` (the engine).
+
+```zig
+// build.zig.zon: .dependencies = .{ .tune = .{ .path = "../Tune" } },
+// build.zig:
+const dep = b.dependency("tune", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tune", dep.module("tune"));
+```
 
 ```zig
 const audio = @import("tune").audio;

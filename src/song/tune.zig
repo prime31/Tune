@@ -153,6 +153,13 @@ pub const Tune = struct {
         return self.looping;
     }
 
+    /// Seconds of one pass, plus the tail for a one-shot.
+    pub fn duration(self: *const Tune) f64 {
+        var frames = self.loop_frames;
+        if (!self.looping) frames += self.tail_frames;
+        return @as(f64, @floatFromInt(frames)) / @as(f64, @floatFromInt(self.sample_rate));
+    }
+
     pub fn busCount(self: *const Tune) usize {
         return self.buses.len;
     }

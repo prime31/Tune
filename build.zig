@@ -20,9 +20,17 @@ pub fn build(b: *std.Build) void {
         .ios_sdk = if (os == .ios) iosSdk(b, target) else null,
     };
 
-    // The library Goose links through CMake: the song core, the audio engine
-    // with its vendored C (stb_vorbis, sokol_audio) and the C ABIs.
-    const lib_mod = libModule(b, target, optimize, options, native_c);
+    // The module another Zig package imports: `dep.module("tune")` gives the
+    // song core and the audio engine. It is also the root of the static
+    // library Goose links through CMake.
+    const lib_mod = b.addModule("tune", .{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+    });
+    addNativeC(b, lib_mod, target, options, native_c);
     const lib = b.addLibrary(.{ .name = "tune", .root_module = lib_mod, .linkage = .static });
     b.installArtifact(lib);
     const lib_step = b.step("lib", "Build only the static library");
@@ -62,7 +70,16 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(play);
     }
 
-    const test_mod = libModule(b, target, optimize, options, native_c);
+    // A module of its own: a test build needs the fixture imports, and the
+    // module a package imports must stay free of them.
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = true,
+    });
+    addNativeC(b, test_mod, target, options, native_c);
     test_mod.addAnonymousImport("fixture_gunshot_ogg", .{ .root_source_file = b.path("assets/sounds/gunshot.ogg") });
     test_mod.addAnonymousImport("fixture_drips_ogg", .{ .root_source_file = b.path("assets/sounds/drips.ogg") });
     test_mod.addAnonymousImport("fixture_smoke_tune", .{ .root_source_file = b.path("tests/fixtures/smoke.tune") });
@@ -80,24 +97,19 @@ const NativeC = struct {
     ios_sdk: ?[]const u8,
 };
 
-fn libModule(
+/// Gives a module that holds the library what its native parts need: the
+/// build options, the vendored C and the system libraries. It must link libc.
+fn addNativeC(
     b: *std.Build,
+    mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
     options: *std.Build.Step.Options,
     native_c: NativeC,
-) *std.Build.Module {
-    const mod = b.createModule(.{
-        .root_source_file = b.path("src/lib.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .pic = true,
-    });
+) void {
     mod.addOptions("build_options", options);
     mod.addIncludePath(b.path("vendor"));
     addVorbis(b, mod);
-    if (!native_c.device) return mod;
+    if (!native_c.device) return;
 
     const os = target.result.os.tag;
     mod.addCSourceFile(.{
@@ -127,7 +139,6 @@ fn libModule(
         },
         else => {},
     }
-    return mod;
 }
 
 /// Compiles stb_vorbis into a module that holds the song core. The module

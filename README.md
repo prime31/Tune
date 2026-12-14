@@ -15,6 +15,7 @@ into a custom binary format to avoid JSON parsing at runtime.
 | `src/audio/` | Audio engine: sounds, voices, buses, effects, cues, device |
 | `src/goose/` | The C ABI that the Goose files bind, and the few bindings that are not public API (`tune_c::`, `walzer_c::`) |
 | `src/cli/` | `tune-render` (song to WAV) and `tune-play` (play on the device) |
+| `build.zig`, `build.zig.zon` | The Zig package: the module `tune` that another project imports, and the build steps |
 | `tune.goose`, `walzer.goose` | Goose package, all in namespace `tune`: the audio engine, and the device-free Walzer song core |
 | `include/tune.h` | C header for the song core |
 | `assets/song_src/` | Our own Walzer songs (`*.js`), packed with the examples |
@@ -43,6 +44,27 @@ zig build test                   # all Zig tests
 
 Run commands from the repo root. Zig 0.17 is required. The UI also needs the
 Goose compiler (set `GOOSE=/path/to/goose`).
+
+## Use as a Zig dependency
+
+The repo is a Zig package that exports one module, `tune`. It gives `tune.tune` (the song core) and `tune.audio`
+(the engine), with libc, the vendored C and the system libraries already set up.
+
+```zig
+// build.zig.zon
+.dependencies = .{ .tune = .{ .path = "../Tune" } },   // or .url and .hash
+
+// build.zig
+const dep = b.dependency("tune", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("tune", dep.module("tune"));
+```
+
+```zig
+const audio = @import("tune").audio;
+```
+
+Pass `.device = false` to `b.dependency` for a build without sokol_audio. The package keeps `tune.goose`,
+`walzer.goose` and `CMakeLists.txt`, so the Goose and CMake users build from the same source.
 
 ## Future work
 
